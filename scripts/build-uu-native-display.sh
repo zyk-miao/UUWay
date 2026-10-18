@@ -4,7 +4,17 @@ repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 stage="$repo_dir/build/native-presenter"
 mkdir -p "$stage"
 wine_headers="${UURB_WINE_HEADERS:-$repo_dir/build/gpu-relay/wine-dev/usr/include/wine}"
-if [[ ! -d "$wine_headers/wine/windows" ]]; then wine_headers=/usr/include/wine; fi
+# Distros disagree on where the Wine headers land: Debian/Ubuntu packages put
+# them under <base>/wine/windows, while Arch's wine package ships
+# /usr/include/wine/windows directly. Probe both depths instead of assuming the
+# Debian layout, so an explicit UURB_WINE_HEADERS is honoured either way.
+if [[ ! -d "$wine_headers/wine/windows" ]]; then
+    if [[ -d "${UURB_WINE_HEADERS:-/usr/include/wine}/windows" ]]; then
+        wine_headers="${UURB_WINE_HEADERS:-/usr/include/wine}"
+    else
+        wine_headers=/usr/include/wine
+    fi
+fi
 [[ -d "$wine_headers/wine/windows" ]] || { echo 'Missing Wine development headers' >&2; exit 1; }
 json_cflags_text="$(pkg-config --cflags json-c)"
 json_libs_text="$(pkg-config --libs json-c)"
