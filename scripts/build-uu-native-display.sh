@@ -6,16 +6,17 @@ mkdir -p "$stage"
 wine_headers="${UURB_WINE_HEADERS:-$repo_dir/build/gpu-relay/wine-dev/usr/include/wine}"
 # Distros disagree on where the Wine headers land: Debian/Ubuntu packages put
 # them under <base>/wine/windows, while Arch's wine package ships
-# /usr/include/wine/windows directly. Probe both depths instead of assuming the
-# Debian layout, so an explicit UURB_WINE_HEADERS is honoured either way.
-if [[ ! -d "$wine_headers/wine/windows" ]]; then
-    if [[ -d "${UURB_WINE_HEADERS:-/usr/include/wine}/windows" ]]; then
-        wine_headers="${UURB_WINE_HEADERS:-/usr/include/wine}"
-    else
-        wine_headers=/usr/include/wine
-    fi
+# /usr/include/wine/windows directly. Accept either spelling of the base --
+# with or without the trailing ``windows`` -- and normalise to the directory
+# that contains it, so an explicit UURB_WINE_HEADERS is honoured as given
+# rather than silently replaced by the Debian default.
+if [[ "${wine_headers##*/}" == windows ]]; then
+    wine_headers="${wine_headers%/windows}"
 fi
-[[ -d "$wine_headers/wine/windows" ]] || { echo 'Missing Wine development headers' >&2; exit 1; }
+if [[ ! -d "$wine_headers/windows" ]]; then
+    wine_headers=/usr/include/wine
+fi
+[[ -d "$wine_headers/windows" ]] || { echo 'Missing Wine development headers' >&2; exit 1; }
 json_cflags_text="$(pkg-config --cflags json-c)"
 json_libs_text="$(pkg-config --libs json-c)"
 read -r -a json_cflags <<< "$json_cflags_text"

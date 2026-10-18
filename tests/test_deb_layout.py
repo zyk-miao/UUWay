@@ -127,6 +127,22 @@ class ManifestCoverageTests(unittest.TestCase):
         for name in packager.DISPLAY_BACKEND_SOURCES:
             self.assertIn(name, packager.PINNED_MAIN_SCRIPTS, name)
 
+    def test_the_declared_refresh_ceiling_matches_the_c_header(self):
+        """The packager's ceiling is compiled into the runtime it describes.
+
+        A bundle whose contract claims a different ceiling than its binary
+        enforces is worse than no declaration at all: the C consumer drops the
+        whole catalogue and the bridge falls back to a single output without
+        saying why. src/native_display_api.h stays the single source of truth.
+        """
+        header = (ROOT / "src/native_display_api.h").read_text()
+        declared = re.search(r"#define\s+UURB_DISPLAY_MAX_REFRESH_HZ\s+(\d+)u", header)
+        self.assertIsNotNone(declared, "UURB_DISPLAY_MAX_REFRESH_HZ is gone from the header")
+        self.assertEqual(int(declared.group(1)), packager.DISPLAY_MAX_REFRESH_HZ)
+        # And the shipped contract must carry the same number.
+        self.assertEqual(packager.HIGH_RATE_INPUT_CONTRACT["display_max_refresh_hz"],
+                         packager.DISPLAY_MAX_REFRESH_HZ)
+
     def test_service_templates_match_the_unit_names_the_installer_writes(self):
         source = (ROOT / "scripts/install-uu-native-service.py").read_text()
         self.assertIn("('text', 'display', 'bridge')", source)

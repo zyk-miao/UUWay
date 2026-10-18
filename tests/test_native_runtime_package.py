@@ -56,7 +56,10 @@ class PackageIsolationTests(unittest.TestCase):
                 release = package.package(root / 'releases', with_input=True)
                 self.assertTrue(release['native_virtual_display_included'])
                 bundle = Path(release['bundle'])
-                self.assertEqual(json.loads((bundle / 'manifest.json').read_text())['contract']['schema_version'], 40)
+                # A virtual-capable runtime now publishes the raised refresh
+                # ceiling too, so the schema advanced 40 -> 42. Schema 40 stays
+                # verifiable so bundles built before it can still be reused.
+                self.assertEqual(json.loads((bundle / 'manifest.json').read_text())['contract']['schema_version'], 42)
                 repacked = package.package(root / 'releases', with_input=True, reuse_runtime_from=bundle)
                 self.assertTrue(repacked['native_virtual_display_included'])
                 loader.write_bytes(self.pe_exports(package.DISPLAY_QUERY_V2_EXPORT))

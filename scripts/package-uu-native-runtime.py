@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path, PurePosixPath
 import shutil
 import stat
@@ -278,7 +279,7 @@ VIRTUAL_INPUT_CONTRACT = dict(DPI_V2_INPUT_CONTRACT, schema_version=40,
     virtual_display_control='reviewed_0x30c004_008_00c_010_014_bounded_user_space_messages',
     virtual_display_lifetime='pidfd_bound_UU_broker_supervisor; 15s_video_track_quiet_window; physical_restore_on_normal_and_forced_stop',
     virtual_display_topology='reviewed_CCD_owned_virtual_selection_and_saved_physical_restore; temporary_Mutter_only',
-    display_max_refresh_hz=144,
+    display_max_refresh_hz=144,   # Raised by HIGH_RATE_INPUT_CONTRACT.
     cursor_boundary='per_output_DXGI_metadata_and_merged_desktop_USER32_snapshot',
     display_session_preserving_reconfiguration='per_output_fresh_capture_and_GPU_ACK_with_guarded_rollback')
 DISPLAY_RUNTIME_COMPONENTS = (
@@ -301,6 +302,12 @@ VAAPI_FIELDS = dict(encoder_backend='amd-vaapi', gpu_message_version=4,
 VAAPI_INPUT_CONTRACT = dict(INPUT_CONTRACT, schema_version=38, **VAAPI_FIELDS)
 VAAPI_CONTRACT = dict(CONTRACT, schema_version=39, **VAAPI_FIELDS)
 VAAPI_VIRTUAL_INPUT_CONTRACT = dict(VIRTUAL_INPUT_CONTRACT, schema_version=41, **VAAPI_FIELDS)
+# The topology refresh ceiling was 144 Hz, below the native rate of common
+# gaming panels.  The C consumer rejects a whole catalogue whose current mode
+# is out of range, so such a panel silently degraded the bridge to one output.
+# The runtime binary changed, so this is a new contract rather than an edit of
+# the shipped one: bundles built at 144 Hz stay verifiable for update/rollback.
+HIGH_RATE_INPUT_CONTRACT = dict(VIRTUAL_INPUT_CONTRACT, schema_version=42, display_max_refresh_hz=300)
 
 
 def digest(path):
@@ -483,8 +490,23 @@ def has_export(checker, path, export):
         return False
 
 
-def display_runtime_contract(sources):
-    """Select v1/v2 only when all replacement artifacts agree."""
+# Mirrors UURB_DISPLAY_MAX_REFRESH_HZ.  Declared here because this module is
+# copied into the bundle, where it can only import the standard library; keep it
+# in step with the header, which stays the single source of truth.  The two are
+# checked against each other by tests/test_deb_layout.py.
+DISPLAY_MAX_REFRESH_HZ = 300
+
+
+def display_runtime_contract(sources, refresh_hz=None):
+    """Select the contract only when all replacement artifacts agree.
+
+    The ceiling is compiled into the Winelib runtime, so the contract has to be
+    chosen from the same value that built it: a bundle that declares a ceiling
+    its binary does not enforce fails at the wrong moment, and the bridge falls
+    back to a single output without saying why.
+    """
+    if refresh_hz is None:
+        refresh_hz = DISPLAY_MAX_REFRESH_HZ
     bridge = sources[INPUT_BRIDGE_COMPONENT]
     loader = sources['runtime/uurb-native-display-loader.dll']
     winelib = sources['runtime/uurb-native-display.dll.so']
@@ -496,7 +518,7 @@ def display_runtime_contract(sources):
                 has_export(verify_pe_export, loader, VIRTUAL_CONTROL_EXPORT) and
                 has_export(verify_elf_export, winelib, VIRTUAL_CONTROL_EXPORT)):
             raise ValueError('Virtual display replacement requires matching bridge, loader and Winelib exports')
-        return VIRTUAL_INPUT_CONTRACT
+        return HIGH_RATE_INPUT_CONTRACT if refresh_hz > 144 else VIRTUAL_INPUT_CONTRACT
     if bridge_v2:
         if not (loader_v2 and winelib_v2):
             raise ValueError('DPI v2 display replacement requires matching UurbDisplayQueryV2 exports in loader and Winelib')
@@ -515,7 +537,7 @@ def verify(directory):
         raise ValueError('Invalid bundle manifest')
     manifest = json.loads(manifest_file.read_text())
     contract = manifest.get('contract')
-    if contract not in (VIRTUAL_INPUT_CONTRACT, VAAPI_VIRTUAL_INPUT_CONTRACT, VAAPI_CONTRACT, VAAPI_INPUT_CONTRACT, CONTRACT, INPUT_CONTRACT, DPI_INPUT_CONTRACT, DPI_V2_INPUT_CONTRACT, DEFERRED_IME_INPUT_CONTRACT, COMPOSITED_INPUT_CONTRACT, NATIVE_IME_INPUT_CONTRACT, SOURCE_PINNED_INPUT_CONTRACT, PRESET_INPUT_CONTRACT, FAILURE_CONTRACT, FAILURE_INPUT_CONTRACT, PINNED_CONTRACT, PINNED_INPUT_CONTRACT, LIFECYCLE_CONTRACT, LIFECYCLE_INPUT_CONTRACT, SOURCE_TIMING_CONTRACT, SOURCE_TIMING_INPUT_CONTRACT, PRE_TIMING_CONTRACT, RECREATE_INPUT_CONTRACT, GEOMETRY_INPUT_CONTRACT, VIRTUAL_TRACE_INPUT_CONTRACT, PADDED_TEXT_INPUT_CONTRACT, TEXT_DIAGNOSTIC_INPUT_CONTRACT, DEFAULT_DISPLAY_INPUT_CONTRACT, META_INPUT_CONTRACT, SETTINGS_INPUT_CONTRACT, GPU_CONFIRM_INPUT_CONTRACT, EMBEDDED_INPUT_CONTRACT, DISPLAY_INPUT_CONTRACT, SERVICE_INPUT_CONTRACT, REVISION_INPUT_CONTRACT, PURE_TEXT_INPUT_CONTRACT, CURSOR_INPUT_CONTRACT, RATE_INPUT_CONTRACT, REFERENCE_CONTRACT, REFERENCE_INPUT_CONTRACT, *LEGACY_DISPLAY_SET_CONTRACTS) or set(manifest) not in ({'contract', 'files'}, {'contract', 'files', 'backend'}):
+    if contract not in (HIGH_RATE_INPUT_CONTRACT, VIRTUAL_INPUT_CONTRACT, VAAPI_VIRTUAL_INPUT_CONTRACT, VAAPI_CONTRACT, VAAPI_INPUT_CONTRACT, CONTRACT, INPUT_CONTRACT, DPI_INPUT_CONTRACT, DPI_V2_INPUT_CONTRACT, DEFERRED_IME_INPUT_CONTRACT, COMPOSITED_INPUT_CONTRACT, NATIVE_IME_INPUT_CONTRACT, SOURCE_PINNED_INPUT_CONTRACT, PRESET_INPUT_CONTRACT, FAILURE_CONTRACT, FAILURE_INPUT_CONTRACT, PINNED_CONTRACT, PINNED_INPUT_CONTRACT, LIFECYCLE_CONTRACT, LIFECYCLE_INPUT_CONTRACT, SOURCE_TIMING_CONTRACT, SOURCE_TIMING_INPUT_CONTRACT, PRE_TIMING_CONTRACT, RECREATE_INPUT_CONTRACT, GEOMETRY_INPUT_CONTRACT, VIRTUAL_TRACE_INPUT_CONTRACT, PADDED_TEXT_INPUT_CONTRACT, TEXT_DIAGNOSTIC_INPUT_CONTRACT, DEFAULT_DISPLAY_INPUT_CONTRACT, META_INPUT_CONTRACT, SETTINGS_INPUT_CONTRACT, GPU_CONFIRM_INPUT_CONTRACT, EMBEDDED_INPUT_CONTRACT, DISPLAY_INPUT_CONTRACT, SERVICE_INPUT_CONTRACT, REVISION_INPUT_CONTRACT, PURE_TEXT_INPUT_CONTRACT, CURSOR_INPUT_CONTRACT, RATE_INPUT_CONTRACT, REFERENCE_CONTRACT, REFERENCE_INPUT_CONTRACT, *LEGACY_DISPLAY_SET_CONTRACTS) or set(manifest) not in ({'contract', 'files'}, {'contract', 'files', 'backend'}):
         raise ValueError('Unreviewed bridge contract')
     # Feature fields are inspected only AFTER exact known-contract matching.
     # This keeps old releases usable without broadening accepted manifests.
@@ -532,7 +554,8 @@ def verify(directory):
             inputs.pop('assets/uuway-penguin.bmp', None)
         # This wrapper was added with multi-output capture. Old immutable
         # bundles did not need it; keep them verifiable for update/rollback.
-        if (contract not in (VIRTUAL_INPUT_CONTRACT, VAAPI_VIRTUAL_INPUT_CONTRACT) and
+        if (contract not in (HIGH_RATE_INPUT_CONTRACT, VIRTUAL_INPUT_CONTRACT,
+                             VAAPI_VIRTUAL_INPUT_CONTRACT) and
                 'scripts/mutter-direct-capture.py' not in manifest['files']):
             inputs.pop('scripts/mutter-direct-capture.py', None)
         # The display catalogue and its KScreen backend arrived with the KDE
@@ -652,12 +675,14 @@ def package(parent, with_input=False, reuse_runtime_from=None, replace_input_bri
         if reuse_runtime_from is not None:
             verify(reuse_runtime_from)
             base_contract = json.loads((reuse_runtime_from / 'manifest.json').read_text())['contract']
-            if not with_input or base_contract not in (SOURCE_PINNED_INPUT_CONTRACT, NATIVE_IME_INPUT_CONTRACT, COMPOSITED_INPUT_CONTRACT, DEFERRED_IME_INPUT_CONTRACT, INPUT_CONTRACT, DPI_INPUT_CONTRACT, DPI_V2_INPUT_CONTRACT, VIRTUAL_INPUT_CONTRACT, *LEGACY_DISPLAY_SET_CONTRACTS):
+            if not with_input or base_contract not in (SOURCE_PINNED_INPUT_CONTRACT, NATIVE_IME_INPUT_CONTRACT, COMPOSITED_INPUT_CONTRACT, DEFERRED_IME_INPUT_CONTRACT, INPUT_CONTRACT, DPI_INPUT_CONTRACT, DPI_V2_INPUT_CONTRACT, VIRTUAL_INPUT_CONTRACT, HIGH_RATE_INPUT_CONTRACT, *LEGACY_DISPLAY_SET_CONTRACTS):
                 raise ValueError('Source-only update requires a compatible source-pinned runtime')
             sources.update({name: reuse_runtime_from / name for name in inputs if name not in PINNED_MAIN_SCRIPTS})
             # Only reviewed Python-only capabilities may advance here: 30->31
             # and 32->33. Schema34's native claim was invalid; repair it to33.
-            if base_contract in (DPI_V2_INPUT_CONTRACT, VIRTUAL_INPUT_CONTRACT):
+            # A virtual-capable base keeps its native claim, including the
+            # raised refresh ceiling it was built with.
+            if base_contract in (DPI_V2_INPUT_CONTRACT, VIRTUAL_INPUT_CONTRACT, HIGH_RATE_INPUT_CONTRACT):
                 contract = base_contract
             elif base_contract == DPI_INPUT_CONTRACT:
                 contract = DPI_INPUT_CONTRACT
@@ -685,7 +710,8 @@ def package(parent, with_input=False, reuse_runtime_from=None, replace_input_bri
                     verify_display_set_bridge(sources[INPUT_BRIDGE_COMPONENT])
                     contract = DPI_INPUT_CONTRACT if base_contract == DPI_INPUT_CONTRACT else INPUT_CONTRACT
             if replace_display_runtime is not None:
-                if base_contract not in (INPUT_CONTRACT, DPI_INPUT_CONTRACT, DPI_V2_INPUT_CONTRACT, VIRTUAL_INPUT_CONTRACT):
+                if base_contract not in (INPUT_CONTRACT, DPI_INPUT_CONTRACT, DPI_V2_INPUT_CONTRACT,
+                                         VIRTUAL_INPUT_CONTRACT, HIGH_RATE_INPUT_CONTRACT):
                     raise ValueError('Display runtime replacement requires a verified schema35/36/37 runtime')
                 for name in DISPLAY_RUNTIME_COMPONENTS:
                     sources[name] = replace_display_runtime / DISPLAY_RUNTIME_SOURCE_NAMES[name]
@@ -696,8 +722,10 @@ def package(parent, with_input=False, reuse_runtime_from=None, replace_input_bri
                 sources[name] = source
         if with_input and reuse_runtime_from is None and has_export(verify_pe_export, sources[INPUT_BRIDGE_COMPONENT], VIRTUAL_BRIDGE_EXPORT):
             contract = display_runtime_contract(sources)
-        if with_input and contract in (INPUT_CONTRACT, DPI_INPUT_CONTRACT, DPI_V2_INPUT_CONTRACT, VIRTUAL_INPUT_CONTRACT):
-            if contract in (DPI_V2_INPUT_CONTRACT, VIRTUAL_INPUT_CONTRACT, VAAPI_VIRTUAL_INPUT_CONTRACT):
+        if with_input and contract in (INPUT_CONTRACT, DPI_INPUT_CONTRACT, DPI_V2_INPUT_CONTRACT,
+                                       VIRTUAL_INPUT_CONTRACT, HIGH_RATE_INPUT_CONTRACT):
+            if contract in (DPI_V2_INPUT_CONTRACT, VIRTUAL_INPUT_CONTRACT, HIGH_RATE_INPUT_CONTRACT,
+                            VAAPI_VIRTUAL_INPUT_CONTRACT):
                 verify_pe_export(sources[INPUT_BRIDGE_COMPONENT], DISPLAY_DPI_V2_EXPORT, 'Input bridge')
                 verify_pe_export(sources['runtime/uurb-native-display-loader.dll'], DISPLAY_QUERY_V2_EXPORT,
                                  'Display loader')
