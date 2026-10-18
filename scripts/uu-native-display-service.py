@@ -12,10 +12,9 @@ import socket
 import stat
 import struct
 import time
-from native_display_config import MutterDisplay
+from native_display_backend import origin_display, recover_layout, selected_display, virtual_displays
 from native_display_guardian import DisplayRouter
 from native_runtime_state import read_private, notify
-from native_virtual_display import VirtualDisplays, VirtualSelectedDisplay, recover_layout
 
 
 def run(config_path):
@@ -57,13 +56,13 @@ def run(config_path):
                 raise RuntimeError('Display endpoint changed during recovery')
             endpoint.unlink()
         recover_layout(config)
-        backend = MutterDisplay()
+        backend = origin_display()
         manifest = read_private(Path(config['bundle']) / 'manifest.json')
-        virtual = VirtualDisplays(backend, Path(config['bundle']) / 'capture/uu-pipewire-native-probe',
-                                  enabled=manifest.get('contract', {}).get('virtual_display_emulation') is True)
+        virtual = virtual_displays(backend, Path(config['bundle']) / 'capture/uu-pipewire-native-probe',
+                                   enabled=manifest.get('contract', {}).get('virtual_display_emulation') is True)
         virtual.recovery_path = parent / 'virtual-layout-recovery.json'
         guardian = DisplayRouter(backend, parent,
-            selected_factory=lambda connector: VirtualSelectedDisplay(connector, virtual))
+            selected_factory=lambda connector: selected_display(connector, virtual))
         guardian.expire()
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
         listener.bind(str(endpoint)); endpoint.chmod(0o600); bound = endpoint.lstat()

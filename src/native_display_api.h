@@ -4,7 +4,13 @@
 #define UURB_DISPLAY_VERSION 1u
 #define UURB_DISPLAY_SNAPSHOT_VERSION 2u
 #define UURB_DISPLAY_MAX_MODES 256u
-#define UURB_DISPLAY_MAX_REFRESH_HZ 144u
+/* Upper bound for an advertised or requested refresh rate.  This was 144 Hz,
+ * which is below the native rate of common gaming panels (165/180/240 Hz) and
+ * made the whole topology catalogue fail closed on such a display: the C
+ * consumer rejects a catalogue whose current mode is out of range, so the
+ * bridge silently degraded to a single output.  The wire field is a
+ * millihertz uint32, so a higher bound needs no ABI change. */
+#define UURB_DISPLAY_MAX_REFRESH_HZ 300u
 #define UURB_DISPLAY_MAX_REFRESH_MILLIHZ (UURB_DISPLAY_MAX_REFRESH_HZ * 1000u)
 #define UURB_DISPLAY_SCALE_COUNT 12u
 #define UURB_DISPLAY_SCALE_MASK ((1u << UURB_DISPLAY_SCALE_COUNT) - 1u)

@@ -554,7 +554,7 @@ class PackageIsolationTests(unittest.TestCase):
                                   preserve_display_session=False)
                 self.assertFalse(installer.existing_display_policy(main.read_text()))
 
-    def test_kde_service_has_no_mutter_dependency_or_display_write_permission(self):
+    def test_kde_service_wires_the_display_guardian_without_mutter_preservation(self):
         spec=importlib.util.spec_from_file_location('kde_installer', ROOT/'scripts/install-uu-native-service.py')
         installer=importlib.util.module_from_spec(spec);spec.loader.exec_module(installer)
         with tempfile.TemporaryDirectory() as temporary:
@@ -565,16 +565,25 @@ class PackageIsolationTests(unittest.TestCase):
             state=root/'state';state.mkdir(mode=0o700)
             with patch.object(installer.Path, 'home', return_value=root), contextlib.redirect_stdout(io.StringIO()):
                 installer.install(bundle, prefix, state/'portal.json', state, state/'text.sock',
-                                  'metadata', kde_readonly=True)
-                with self.assertRaisesRegex(ValueError, 'KDE'):
+                                  'metadata', preserve_display_session=False)
+                # Explicit preservation still needs a geometry-aware bundle;
+                # asking for it without one must not silently install a policy
+                # the runtime cannot honour.
+                verified = installer.trial.bundle_tools.verify(bundle)
+                without_geometry = dict(verified, native_display_geometry_included=False)
+                with self.assertRaisesRegex(ValueError, 'incompatible bundle'), \
+                        patch.object(installer.trial.bundle_tools, 'verify',
+                                     return_value=without_geometry):
                     installer.install(bundle, prefix, state/'portal.json', state, state/'text.sock',
-                                      preserve_display_session=True, kde_readonly=True)
+                                      'metadata', preserve_display_session=True)
             units=root/'.config/systemd/user'
             bridge=(units/'uu-native-bridge.service').read_text()
-            self.assertNotIn('uu-native-display.service', bridge)
-            self.assertNotIn('--allow-display-reconfigure', bridge)
+            self.assertIn('Wants=uu-native-display.service', bridge)
+            self.assertIn('After=uu-native-display.service', bridge)
+            self.assertIn('--allow-display-reconfigure', bridge)
             self.assertNotIn('@DISPLAY_', bridge)
-            self.assertFalse((units/'uu-native-display.service').exists())
+            self.assertNotIn('--preserve-display-session', bridge)
+            self.assertTrue((units/'uu-native-display.service').exists())
 
     def test_managed_display_policy_does_not_guess_from_comments_or_unknown_options(self):
         spec = importlib.util.spec_from_file_location('policy_installer', ROOT/'scripts/install-uu-native-service.py')

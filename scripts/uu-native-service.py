@@ -562,10 +562,10 @@ def run(config_path, preserve_display_session=False, allow_display_reconfigure=F
     # console survived in JSON but never reached HKCU after a restart.
     apply_desktop_image(Path(config['prefix']), config_path.parent)
     # Expose the native display catalogue to UU so its mode list stays
-    # complete.  The native bridge is read-only by default; only an explicit
-    # opt-in enables remote writes to Mutter.
+    # complete.  This is the endpoint UU enumerates monitors and outputs from;
+    # which compositor sits behind it is the display service's business.
     display_socket = (Path(config['state_parent']) / 'display.sock'
-                      if verified.get('native_display_included') and not plasma_wayland() else None)
+                      if verified.get('native_display_included') else None)
     preserve_display_session = bool(preserve_display_session and allow_display_reconfigure)
     backend, endpoint = text_configuration(config, config_path.parent)
     stopping = False

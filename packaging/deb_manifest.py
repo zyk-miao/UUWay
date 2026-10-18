@@ -21,6 +21,8 @@ RUNTIME_SCRIPTS = (
     'configure-uu-wine-mappings.py',
     'desktop_backend.py',
     'install-uu-native-service.py',
+    'kde_screen_display.py',
+    'native_display_backend.py',
     'native_display_config.py',
     'native_display_confirmation.py',
     'native_display_guardian.py',

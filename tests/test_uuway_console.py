@@ -2,6 +2,7 @@
 import importlib.util
 import os
 from pathlib import Path
+import socket
 import stat
 import tempfile
 import unittest
@@ -14,12 +15,55 @@ spec.loader.exec_module(console)
 
 
 class ConsoleConfigTests(unittest.TestCase):
-    def test_plasma_rejects_display_requests_before_connecting_to_old_socket(self):
-        with patch.object(console, 'PLASMA_READONLY', True), \
-                patch.object(console.socket, 'socket') as connect:
-            with self.assertRaisesRegex(ValueError, 'KDE'):
-                console._display_request({'state_parent': '/tmp/unused'}, {'version': 1, 'op': 'apply'})
-            connect.assert_not_called()
+    def test_display_requests_reach_the_guardian_socket_on_plasma(self):
+        sent = []
+
+        class FakeSocket:
+            def __init__(self, *unused, **ignored):
+                sent.append('opened')
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *unused):
+                return False
+
+            def settimeout(self, value):
+                pass
+
+            def connect(self, path):
+                sent.append(('connect', str(path)))
+
+            def sendall(self, payload):
+                sent.append(('sendall', payload))
+
+            def send(self, payload):
+                sent.append(('send', payload))
+                return len(payload)
+
+            def recv(self, count):
+                return b'{"ok":true,"width":1920,"height":1080}'
+
+            def close(self):
+                sent.append('closed')
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            state.chmod(0o700)
+            endpoint = state / 'display.sock'
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            listener.bind(str(endpoint))
+            endpoint.chmod(0o600)
+            try:
+                with patch.object(console.socket, 'socket', FakeSocket):
+                    self.assertEqual(
+                        console._display_request({'state_parent': str(state)},
+                                                 {'version': 1, 'op': 'inspect'}),
+                        {'ok': True, 'width': 1920, 'height': 1080})
+            finally:
+                listener.close()
+        self.assertIn(('connect', str(endpoint)), sent)
+        self.assertIn('opened', sent)
 
     def test_update_cache_rejects_wrong_shapes_and_invalid_timestamps(self):
         for value in ([], 'invalid', None, 42):

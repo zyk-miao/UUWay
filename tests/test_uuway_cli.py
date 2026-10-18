@@ -228,18 +228,20 @@ class RuntimeStepTests(CliCase):
         self.assertEqual(command[command.index("--cursor-mode") + 1], "metadata")
         self.assertIn("--preserve-display-session", command)
 
-    def test_plasma_install_disables_display_writes_and_guardian(self):
+    def test_plasma_install_keeps_display_writes_without_mutter_preservation(self):
+        # Plasma gets the display guardian now that KScreen has a rollback
+        # backend; only Mutter's exclusive-layout preservation stays off.
         with patch.object(cli, 'plasma_wayland', return_value=True):
             self.run_runtime()
             command = self.install_command()
-            self.assertIn('--kde-readonly', command)
+            self.assertNotIn('--kde-readonly', command)
             self.assertIn('--no-preserve-display-session', command)
             self.assertNotIn('--preserve-display-session', command)
             self.commands.clear()
             ctx = self.record_commands(self.context())
             ctx.dry_run = True
             self.quiet(cli.start_run, ctx)
-            self.assertNotIn('uu-native-display.service', ' '.join(' '.join(c) for c in self.commands))
+            self.assertIn('uu-native-display.service', ' '.join(' '.join(c) for c in self.commands))
 
     def test_existing_install_keeps_what_the_console_saved(self):
         self.run_runtime(config={"cursor_mode": "composited"})

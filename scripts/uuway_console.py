@@ -39,10 +39,10 @@ SERVICE_NAMES = {
     "uu-native-text.service": "文字兼容服务",
     "uu-native-display.service": "显示保护服务",
 }
-PLASMA_READONLY = (os.environ.get('XDG_SESSION_TYPE') == 'wayland' and
-                   'KDE' in os.environ.get('XDG_CURRENT_DESKTOP', '').split(':'))
-if PLASMA_READONLY:
-    SERVICE_NAMES.pop('uu-native-display.service')
+# Mutter can create virtual outputs; Plasma can only stream one, which does not
+# extend the desktop, so the Super Screen controls stay unavailable there.
+VIRTUAL_DISPLAYS = not (os.environ.get('XDG_SESSION_TYPE') == 'wayland' and
+                        'KDE' in os.environ.get('XDG_CURRENT_DESKTOP', '').split(':'))
 
 
 def _private_dir(path):
@@ -412,8 +412,6 @@ def _publish_file_uris(uris):
 
 
 def _display_request(runtime, request):
-    if PLASMA_READONLY:
-        raise ValueError("KDE 会话不支持远程修改显示模式")
     if not runtime:
         raise ValueError("运行配置不可用")
     path = Path(runtime["state_parent"]) / "display.sock"
@@ -1180,10 +1178,10 @@ class Console:
     def _show_display(self, value, force=False):
         if value is None:
             self.display_state = None
-            self.display_current.set_text("请在 KDE 系统设置中调整显示器" if PLASMA_READONLY else "暂时无法读取显示器")
-            self.display_summary.set_text("只读" if PLASMA_READONLY else "未就绪")
-            self.display_detail.set_text("KDE 会话不支持远程修改显示模式。" if PLASMA_READONLY else
-                                         "请启动显示服务，并确认 GNOME Wayland 桌面已登录。")
+            self.display_current.set_text("暂时无法读取显示器")
+            self.display_summary.set_text("未就绪")
+            self.display_detail.set_text("请启动显示服务（uuway refresh --restart-display），"
+                                         "并确认桌面已登录。")
             self.display_modes.set_sensitive(False)
             self.display_scales.set_sensitive(False)
             self.display_apply_button.set_sensitive(False)

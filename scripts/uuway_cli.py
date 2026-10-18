@@ -43,12 +43,16 @@ SERVICES = ('uu-native-display', 'uu-native-text', 'uu-native-bridge')
 
 
 def desktop_services():
-    return tuple(name for name in SERVICES if name != 'uu-native-display' or not plasma_wayland())
+    return tuple(SERVICES)
 
 
 def display_service_available():
-    """The GNOME display guardian is not installed on KDE."""
-    return not plasma_wayland()
+    """Whether remote display reconfiguration is available on this desktop.
+
+    Both supported desktops now have a rollback backend: Mutter through its
+    D-Bus transaction API, Plasma through the KScreen command line.
+    """
+    return True
 GDM_CONFIGS = (Path('/etc/gdm3/custom.conf'), Path('/etc/gdm/custom.conf'))  # Debian/Ubuntu, Fedora/Arch
 AUTOLOGIN_KEYS = ('AutomaticLoginEnable', 'AutomaticLogin')
 TIMED_KEYS = ('TimedLoginEnable', 'TimedLogin', 'TimedLoginDelay')
@@ -302,7 +306,7 @@ def check_environment(ctx):
     if session != 'wayland' or not ('GNOME' in desktop or plasma_wayland()):
         raise SetupError(f'请在 GNOME 或 KDE Plasma Wayland 会话里运行'
                          f'（当前会话：{session or "未知"} / {desktop or "未知"}）。')
-    ok('KDE Plasma Wayland（显示模式只读）' if plasma_wayland() else 'GNOME Wayland 会话')
+    ok('KDE Plasma Wayland（KScreen 显示后端）' if plasma_wayland() else 'GNOME Wayland 会话')
     backend = select_backend(ctx)
     ctx.backend = backend
     if backend == 'amd':
@@ -721,7 +725,8 @@ def portal_run(ctx):
         backup = ctx.restore_state.with_name(ctx.restore_state.name + f'.before-{int(time.time())}')
         ctx.restore_state.rename(backup)
     info('接下来会检查屏幕共享：请选择一块显示器，并勾选「记住」。')
-    info('运行后，UU 可切换本次 GNOME 会话的所有活动显示器，包括之后创建的超级屏。')
+    info('运行后，UU 可切换本次会话的所有活动显示器。' if plasma_wayland() else
+         '运行后，UU 可切换本次 GNOME 会话的所有活动显示器，包括之后创建的超级屏。')
     try:
         ctx.run([PYTHON, ROOT / 'scripts/probe-wayland-portal.py', '--capture-check',
                  '--restore-state', ctx.restore_state])
@@ -849,9 +854,10 @@ def runtime_run(ctx):
                '--state-parent', ctx.state_dir, '--text-socket', ctx.state_dir / 'text.sock',
                '--backend', ctx.backend]
     if plasma_wayland():
-        # KDE has no display guardian, and its display configuration is read-only,
-        # so the GNOME-oriented display policy is explicitly turned off.
-        command += ['--kde-readonly', '--no-preserve-display-session']
+        # Plasma keeps the display guardian (the KScreen backend has its own
+        # rollback), but never Mutter's exclusive-layout preservation: only
+        # Mutter can recreate a session that UU took over.
+        command += ['--no-preserve-display-session']
     elif not ctx.runtime_config.exists():
         # A re-run must keep what the console saved, so these only go in on a fresh install.
         command += ['--cursor-mode', 'metadata', '--preserve-display-session']
@@ -905,7 +911,7 @@ def start_run(ctx):
     if restart_display:
         if unit_active(ctx, 'uu-native-bridge'):
             ctx.run(['systemctl', '--user', 'stop', 'uu-native-bridge.service'])
-        info('加载多屏与超级屏显示服务；现有超级屏会移除。')
+        info('加载多屏显示服务。' if plasma_wayland() else '加载多屏与超级屏显示服务；现有超级屏会移除。')
         ctx.run(['systemctl', '--user', 'restart', 'uu-native-display.service'])
         ctx.restart_bridge = True
     ctx.run(['systemctl', '--user', 'enable', '--now',
