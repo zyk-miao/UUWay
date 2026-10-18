@@ -24,6 +24,22 @@ def _safe_directory(path):
         raise ValueError(f"Unsafe console installation directory: {path}")
 
 
+def _write_entry(path, content):
+    """Replace our own entry atomically; never adopt an unrelated file."""
+    if path.exists() or path.is_symlink():
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or not path.read_text().startswith(MARKER):
+            raise ValueError("Refusing to replace an unrelated menu entry")
+    fd, name = tempfile.mkstemp(prefix=".uuway-console-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            stream.write(content); stream.flush(); os.fsync(stream.fileno())
+        os.chmod(name, 0o644); os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
 def run():
     info = SOURCE.lstat()
     if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size < 2 * 1024 * 1024:
@@ -79,14 +95,15 @@ def run():
         "Comment=UUWay Linux 原生 bridge：服务、输入、显示和文件接收\n"
         f"Exec=\"{target}\"\nIcon={icon}\n"
         "Terminal=false\nCategories=Settings;Utility;\nStartupNotify=true\n")
-    fd, name = tempfile.mkstemp(prefix=".uuway-console-", dir=menu)
-    try:
-        with os.fdopen(fd, "w") as stream:
-            stream.write(content); stream.flush(); os.fsync(stream.fileno())
-        os.chmod(name, 0o644); os.replace(name, desktop)
-    finally:
-        if os.path.exists(name):
-            os.unlink(name)
+    _write_entry(desktop, content)
+    # KDE starts the tray from the session autostart directory; the entry is
+    # written through the same guard so an unrelated file is never adopted.
+    autostart = Path.home() / ".config/autostart"
+    _safe_directory(autostart)
+    _write_entry(autostart / "uuway-tray.desktop", MARKER + (
+        "[Desktop Entry]\nType=Application\nName=UUWay 托盘\n"
+        f'Exec="{target}" --tray\nIcon={icon}\n'
+        "Terminal=false\nStartupNotify=false\n"))
     migration = retire_legacy_launchers()
     config = Path.home() / '.config/uurb'
     _safe_directory(config)

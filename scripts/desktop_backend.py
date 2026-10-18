@@ -7,9 +7,18 @@ from pathlib import Path
 import subprocess
 
 
+def _packaged_wine_directory():
+    """The AUR package ships its own hash-verified WineHQ 11.0 here.
+
+    Kept as a seam so tests do not depend on whether this host has uuway-git
+    installed.
+    """
+    return Path('/opt/uuway/wine-11.0/bin')
+
+
 def wine_bin_directory(system=Path('/opt/wine-stable/bin'), local=None):
     local = local if local is not None else Path.home() / '.local/opt/uuway/wine-11.0/bin'
-    packaged = Path('/opt/uuway/wine-11.0/bin')
+    packaged = _packaged_wine_directory()
     if (packaged / 'wine').is_file():
         return packaged
     return local if not (system / 'wine').is_file() and (local / 'wine').is_file() else system

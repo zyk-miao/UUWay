@@ -41,11 +41,14 @@ class PlasmaTests(unittest.TestCase):
             system, local = Path(directory) / 'system', Path(directory) / 'local'
             system.mkdir()
             local.mkdir()
-            self.assertEqual(backend.wine_bin_directory(system, local), system)
-            (local / 'wine').touch()
-            self.assertEqual(backend.wine_bin_directory(system, local), local)
-            (system / 'wine').touch()
-            self.assertEqual(backend.wine_bin_directory(system, local), system)
+            # The packaged path is host state: on a machine that has uuway-git
+            # installed it exists, which would otherwise short-circuit the call.
+            with patch.object(backend, '_packaged_wine_directory', return_value=Path(directory) / 'packaged'):
+                self.assertEqual(backend.wine_bin_directory(system, local), system)
+                (local / 'wine').touch()
+                self.assertEqual(backend.wine_bin_directory(system, local), local)
+                (system / 'wine').touch()
+                self.assertEqual(backend.wine_bin_directory(system, local), system)
 
     def test_session_detection(self):
         self.assertTrue(backend.plasma_wayland(dict(XDG_SESSION_TYPE='wayland', XDG_CURRENT_DESKTOP='KDE')))
