@@ -13,60 +13,48 @@ struct uurb_native_events {
     int keyboard;
 };
 
-/* The output the pointer is confined to, and the workspace it sits in.
+/* The output the pointer is confined to.
  *
  * The wire carries Win32 SendInput coordinates: 0..65535 across the desktop.
- * The compositor maps a uinput absolute device's whole ``absinfo`` range over
- * the whole workspace, so an unqualified device lets the pointer walk onto a
- * monitor that is not being streamed. Advertising only the sub-range that
- * covers this output confines it, and that sub-range is exact because the
- * mapping is proportional: the value that must land on the output's right
- * edge is its share of the workspace width.
+ * The compositor maps a uinput absolute device proportionally -- it divides the
+ * raw value by the device's own ``absinfo.maximum`` and scales the result over
+ * the whole workspace -- so the range is what decides which part of the desktop
+ * the pointer can reach. Ranging the device over just this output's pixels
+ * confines it, and it is the caller's job to refuse an output that does not
+ * start at the workspace origin, because the mapping has no translation.
  */
 struct uurb_native_pointer_map {
     int mapped;                              /* 0 = legacy whole-desktop range */
-    int width, height;                       /* output size, workspace pixels */
-    int workspace_width, workspace_height;
+    int width, height;                       /* output size, in its own pixels */
 };
 
-/* Device maximum for one axis.
+/* Device maximum for one axis: the output's last pixel.
  *
- * The compositor normalises the raw value over ``[0, absinfo.maximum]`` and
- * maps that proportionally across the whole workspace. So to reach only this
- * output, whose width is ``span`` of the ``workspace_span`` the compositor
- * lays out, the device must stop at output/workspace of the full range -- and
- * only when the output starts at the workspace origin, since the mapping has
- * no translation this device can express.
- */
-static inline int uurb_native_pointer_max(int span, int workspace_span)
+ * Then the compositor's proportional mapping covers exactly this output, since
+ * ``absinfo.maximum`` is the value it treats as the far edge of the range.
+ * Passing the output *size* here instead would let the pointer reach one pixel
+ * past its right edge, which is the first pixel of whatever comes next. */
+static inline int uurb_native_pointer_max(int span)
 {
-    if (span >= workspace_span || span < 1) return 65535;
-    long long value = (65535LL * span + workspace_span / 2) / workspace_span;
-    if (value < 1) return 1;
-    return value > 65535 ? 65535 : (int)value;
+    return span > 1 ? span - 1 : 0;
 }
 
 /* One wire coordinate, as a position inside the mapped output.
  *
- * The wire is 0..65535 across the desktop. The device is ranged over this
- * output's share of the workspace, so the emitted value is in output pixels:
- * the phone's whole width becomes the whole output, and the last addressable
- * position is the output's last pixel -- never its width, which the compositor
- * would read as the first pixel of whatever comes next. */
+ * The phone's whole width becomes the whole output, so a tap the user aimed at
+ * the right edge lands on the output's last pixel and a tap in the middle lands
+ * in the middle. Values outside the wire range are clamped, never wrapped. */
 static inline int uurb_native_pointer_axis(const struct uurb_native_pointer_map *map, int raw, int span)
 {
     if (!map->mapped) {
         if (raw < 0) return 0;
         return raw > 65535 ? 65535 : raw;
     }
-    if (span < 2) return 0;
     if (raw < 0) raw = 0;
     if (raw > 65535) raw = 65535;
-    int limit = span - 1;
-    if (raw == 65535) return limit;
-    int value = (int)(((long long)raw * limit + 32767) / 65535);
-    return value > limit ? limit : value;
+    return (int)(((long long)raw * uurb_native_pointer_max(span) + 32767) / 65535);
 }
+
 static inline void uurb_emit(struct uurb_native_events *out, unsigned type, unsigned code, int value)
 {
     out->events[out->count++] = (struct input_event){.type = type, .code = code, .value = value};
@@ -105,7 +93,7 @@ static inline unsigned uurb_evdev_key(unsigned scan, unsigned extended, unsigned
 static inline int uurb_native_translate(const uurb_x11_input_event *in, struct uurb_native_events *out,
                                         const struct uurb_native_pointer_map *pointer_map)
 {
-    static const struct uurb_native_pointer_map whole_desktop = {0, 0, 0, 0, 0};
+    static const struct uurb_native_pointer_map whole_desktop = {0, 0, 0};
     if (!pointer_map) pointer_map = &whole_desktop;
     memset(out, 0, sizeof(*out));
     unsigned flags = in->flags;

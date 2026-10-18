@@ -64,42 +64,42 @@ int main(void)
 
     /* A pointer confined to one output of a wider workspace.
      *
-     * The compositor normalises the raw value over the device range and maps
-     * that across the whole workspace, so the device range is this output's
-     * share of the workspace and the emitted value is the position inside the
-     * output -- in output pixels, which is what the wire's 0..65535 is scaled
-     * into. Y here is the full workspace height, so it stays 1:1. */
+     * The compositor divides the raw value by the device's own maximum and
+     * scales that over the whole workspace, so the device range is the output's
+     * own pixels: its last pixel is the far edge, and the compositor's mapping
+     * then covers exactly this output. The wire's 0..65535 becomes a position
+     * inside the output, which is what the phone is showing. */
     const int mouse_move = UURB_MOUSEEVENTF_MOVE | UURB_MOUSEEVENTF_ABSOLUTE;
-    struct uurb_native_pointer_map map = {.mapped = 1, .width = 2560, .height = 1600,
-                                          .workspace_width = 3243, .workspace_height = 1600};
-    const int axis_x = uurb_native_pointer_max(2560, 3243);
-    assert(axis_x < 65535);                       /* 2560 of a 3243-wide workspace */
-    assert(uurb_native_pointer_max(1600, 1600) == 65535);
+    struct uurb_native_pointer_map map = {.mapped = 1, .width = 2560, .height = 1600};
+    assert(uurb_native_pointer_max(2560) == 2559);
+    assert(uurb_native_pointer_max(1600) == 1599);
+    assert(uurb_native_pointer_max(2) == 1);
+    assert(uurb_native_pointer_max(1) == 0);
     in = (uurb_x11_input_event){.type = UURB_X11_INPUT_MOUSE, .flags = (uint32_t)mouse_move, .x = 65535, .y = 65535};
     assert(uurb_native_translate(&in, &out, &map));
     assert(out.events[0].code == ABS_X && out.events[0].value == 2559);
     assert(out.events[1].code == ABS_Y && out.events[1].value == 1599);
-    /* Never past the output's own pixels, whatever the wire says. */
-    assert(out.events[0].value < 2560 && out.events[1].value < 1600);
-    /* The device range would place the output's far edge where it ends. */
-    assert(2560 * 65535 / axis_x <= 3243 && (2560 - 1) * 65535 / axis_x > 0);
+    /* Never the width itself: the compositor would read that as the first
+     * pixel of whatever comes after the output. */
+    assert(out.events[0].value < map.width && out.events[1].value < map.height);
     in.x = 0; in.y = 0;
     assert(uurb_native_translate(&in, &out, &map) && out.events[0].value == 0 && out.events[1].value == 0);
     /* Mid-screen is mid-output: the mapping is linear, not offset. */
     in.x = 32768; in.y = 32768;
     assert(uurb_native_translate(&in, &out, &map));
     assert(out.events[0].value == 1280 && out.events[1].value == 800);
-    /* Values past the wire range are clamped, never wrapped. */
+    /* Values outside the wire range are clamped, never wrapped. */
     in.x = 70000; in.y = -5;
     assert(uurb_native_translate(&in, &out, &map));
     assert(out.events[0].value == 2559 && out.events[1].value == 0);
-    /* An output smaller than the workspace on both axes. */
-    struct uurb_native_pointer_map small = {.mapped = 1, .width = 1280, .height = 720,
-                                            .workspace_width = 3243, .workspace_height = 1600};
+    /* A different output size ranges the same device differently. */
+    struct uurb_native_pointer_map small = {.mapped = 1, .width = 1280, .height = 720};
     in.x = 65535; in.y = 65535;
     assert(uurb_native_translate(&in, &out, &small));
     assert(out.events[0].value == 1279 && out.events[1].value == 719);
-    assert(uurb_native_pointer_max(1280, 3243) < axis_x);
+    in.x = 32768; in.y = 32768;
+    assert(uurb_native_translate(&in, &out, &small));
+    assert(out.events[0].value == 640 && out.events[1].value == 360);
     /* A legacy launcher keeps the historical whole-desktop range. */
     in.x = 65535; in.y = 65535;
     assert(uurb_native_translate(&in, &out, NULL));

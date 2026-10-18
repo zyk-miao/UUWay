@@ -203,14 +203,13 @@ static int configure_device(int fd, int keyboard)
         SET(UI_SET_EVBIT, EV_ABS);
         SET(UI_SET_PROPBIT, INPUT_PROP_POINTER);
         for (unsigned axis = ABS_X; axis <= ABS_Y; ++axis) {
-            /* Range the axis over the mapped output so the compositor's
-             * proportional mapping cannot reach a screen the phone is not
-             * showing. */
+            /* Range the axis over the mapped output's own pixels, so the
+             * compositor's proportional mapping cannot reach a screen the
+             * phone is not showing. */
             struct uinput_abs_setup abs = {.code = axis,
                 .absinfo = {.minimum = 0,
-                    .maximum = uurb_native_pointer_max(axis == ABS_X ? pointer_map.width : pointer_map.height,
-                                                       axis == ABS_X ? pointer_map.workspace_width
-                                                                     : pointer_map.workspace_height)}};
+                    .maximum = uurb_native_pointer_max(axis == ABS_X ? pointer_map.width
+                                                                     : pointer_map.height)}};
             SET(UI_ABS_SETUP, &abs);
         }
     }
@@ -396,9 +395,15 @@ static int serve_client(int fd, const char token[64])
     return 1;
 }
 /* ``<output_w>x<output_h>/<workspace_w>x<workspace_h>`` -- the output the
- * pointer is confined to, and the workspace it has to be placed inside.
- * Parsing is strict: a launcher that cannot describe the output must say so by
- * passing the legacy keyword, never by passing a string this quietly ignores. */
+ * pointer is confined to, and the workspace it sits in.
+ *
+ * Only the output size is used here, because the compositor's mapping is
+ * proportional from the workspace origin: ranging the device over the output's
+ * own pixels confines the pointer exactly when the output starts at (0,0).
+ * The launcher establishes that, and refuses the scope when it does not hold;
+ * the workspace span travels with the request so both sides assert the same
+ * fact. Parsing stays strict: a launcher that cannot describe the output must
+ * say so with the legacy keyword, never with a string this quietly ignores. */
 static int parse_pointer_map(const char *value)
 {
     unsigned width, height, workspace_width, workspace_height;
@@ -410,8 +415,6 @@ static int parse_pointer_map(const char *value)
         workspace_width > 65535 || workspace_height > 65535) return 0;
     pointer_map.mapped = 1;
     pointer_map.width = (int)width; pointer_map.height = (int)height;
-    pointer_map.workspace_width = (int)workspace_width;
-    pointer_map.workspace_height = (int)workspace_height;
     return 1;
 }
 int main(int argc, char **argv)
@@ -525,12 +528,10 @@ int main(int argc, char **argv)
 #endif
            );
     if (pointer_map.mapped)
-        printf("\"pointer_output\":\"%dx%d\",\"pointer_workspace\":\"%dx%d\","
-               "\"pointer_axis_max\":\"%dx%d\",",
+        printf("\"pointer_output\":\"%dx%d\",\"pointer_axis_max\":\"%dx%d\",",
                pointer_map.width, pointer_map.height,
-               pointer_map.workspace_width, pointer_map.workspace_height,
-               uurb_native_pointer_max(pointer_map.width, pointer_map.workspace_width),
-               uurb_native_pointer_max(pointer_map.height, pointer_map.workspace_height));
+               uurb_native_pointer_max(pointer_map.width),
+               uurb_native_pointer_max(pointer_map.height));
     printf("\"legacy_whole_desktop\":%s}\n", pointer_map.mapped ? "false" : "true"); fflush(stdout);
     result = 0;
     while (!stopping && now_ms() < lifetime) {
