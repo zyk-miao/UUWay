@@ -348,3 +348,62 @@ class RouterPendingTests(unittest.TestCase):
         router, unused = self._router({0: {'target': {}}, 1: None})
         with self.assertRaisesRegex(RuntimeError, 'Another output'):
             router.request({'version': 1, 'op': 'apply', 'output': 1})
+
+
+class PointerScopeTests(unittest.TestCase):
+    """The pointer scope string the launcher hands to the native input device."""
+
+    def setUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('uu_native_trial', ROOT / 'scripts/uu-native-trial.py')
+        self.trial = importlib.util.module_from_spec(spec)
+        # The module parses argv only under __main__, so loading is side-effect free.
+        spec.loader.exec_module(self.trial)
+
+    def scope(self, topology, measured, plasma=True):
+        with mock.patch.object(self.trial, 'plasma_wayland', return_value=plasma), \
+                mock.patch.object(self.trial, 'plasma_workspace_size', return_value=measured):
+            return self.trial.pointer_scope(topology)
+
+    def topology(self, connector='eDP-1', width=2560, height=1600):
+        return dict(connectors=[connector], modes=[dict(width=width, height=height)])
+
+    def measured(self, x=0, y=0, width=2560, height=1600, left=0, top=0,
+                 workspace_width=3627, workspace_height=1600):
+        return dict(output=dict(x=x, y=y, width=width, height=height),
+                    workspace=dict(left=left, top=top, width=workspace_width,
+                                   height=workspace_height))
+
+    def test_origin_output_gets_a_confined_scope(self):
+        self.assertEqual(self.scope(self.topology(), self.measured()), '2560x1600/3627x1600')
+
+    def test_output_matching_its_workspace_still_reports_the_span(self):
+        self.assertEqual(self.scope(self.topology(), self.measured(workspace_width=2560)),
+                         '2560x1600/2560x1600')
+
+    def test_non_origin_output_declines_instead_of_misplacing_the_pointer(self):
+        # The device range maps proportionally from the workspace origin, so a
+        # monitor to the right of another one cannot be expressed as a
+        # sub-range: accepting it would offset every tap by the other screen's
+        # width.
+        self.assertIsNone(self.scope(self.topology('HDMI-A-1', 1920, 1080),
+                                     self.measured(x=1707, width=1920, height=1080)))
+
+    def test_mismatched_or_implausible_measurements_decline(self):
+        for measured in (self.measured(width=1920),               # size disagrees with topology
+                         self.measured(workspace_width=1280),     # workspace smaller than output
+                         self.measured(left=100),                 # workspace does not start at origin
+                         None):                                   # layout unreadable
+            with self.subTest(measured=measured):
+                self.assertIsNone(self.scope(self.topology(), measured))
+
+    def test_topology_without_one_clear_output_declines(self):
+        for topology in (None, {}, self.topology(width=0), self.topology(width='2560'),
+                         dict(connectors=['eDP-1', 'HDMI-A-1'], modes=[dict(width=2560, height=1600)]),
+                         dict(connectors=['eDP-1'], modes=[dict(width=2560, height=1600),
+                                                           dict(width=1920, height=1080)])):
+            with self.subTest(topology=topology):
+                self.assertIsNone(self.scope(topology, self.measured()))
+
+    def test_gnome_sessions_keep_the_mutter_path(self):
+        self.assertIsNone(self.scope(self.topology(), self.measured(), plasma=False))

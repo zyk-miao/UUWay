@@ -30,6 +30,56 @@ def plasma_wayland(environ=None):
             'KDE' in environ.get('XDG_CURRENT_DESKTOP', '').split(':'))
 
 
+def plasma_workspace_size(connector):
+    """Bounding box of the enabled outputs, plus the connector's own rectangle.
+
+    The pointer confinement needs the workspace span: the compositor maps an
+    absolute device's range across the whole workspace, so being able to reach
+    only one output means covering that output's share of this rectangle.
+    Returns ``None`` when the layout cannot be read or the connector is not an
+    enabled output.
+    """
+    environment = dict(os.environ, QT_LINUX_ACCESSIBILITY_ALWAYS_ON='0',
+                       QT_ACCESSIBILITY='0', NO_AT_BRIDGE='1')
+    try:
+        result = subprocess.run(['kscreen-doctor', '-j'], capture_output=True, text=True,
+                                timeout=5, check=True, env=environment)
+        outputs = json.loads(result.stdout).get('outputs')
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if not isinstance(outputs, list):
+        return None
+    return plasma_workspace_size_from(outputs, connector)
+
+
+def plasma_workspace_size_from(outputs, connector):
+    """The part of :func:`plasma_workspace_size` that does not read the desktop."""
+    boxes, selected = [], None
+    for output in outputs:
+        if not isinstance(output, dict) or output.get('enabled') is not True:
+            continue
+        size, position = output.get('size'), output.get('pos')
+        if not isinstance(size, dict) or not isinstance(position, dict):
+            continue
+        width, height = size.get('width'), size.get('height')
+        x, y = position.get('x'), position.get('y')
+        if any(type(value) is not int for value in (width, height, x, y)) or width < 2 or height < 2:
+            continue
+        boxes.append((x, y, x + width, y + height))
+        # KScreen reports the mode size, which is what the compositor's
+        # proportional mapping is expressed in.
+        if output.get('name') == connector and output.get('rotation') == 1:
+            selected = dict(x=x, y=y, width=width, height=height)
+    if not boxes or selected is None:
+        return None
+    left = min(box[0] for box in boxes)
+    top = min(box[1] for box in boxes)
+    right = max(box[2] for box in boxes)
+    bottom = max(box[3] for box in boxes)
+    return dict(output=selected, workspace=dict(left=left, top=top,
+                                                width=right - left, height=bottom - top))
+
+
 def plasma_topology(data):
     """Pick one usable output out of a possibly multi-output KDE layout.
 

@@ -29,7 +29,8 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from desktop_backend import plasma_wayland, current_plasma_topology, wine_bin_directory
+from desktop_backend import (plasma_wayland, current_plasma_topology, plasma_workspace_size,
+                             wine_bin_directory)
 WINE = str(wine_bin_directory() / 'wine')
 WINESERVER = str(wine_bin_directory() / 'wineserver')
 spec = importlib.util.spec_from_file_location('native_bundle', ROOT / 'scripts/package-uu-native-runtime.py')
@@ -417,6 +418,46 @@ def recover_interrupted(prefix, state_parent):
     event('native_runtime_recovery_finished')
 
 
+def pointer_scope(topology):
+    """Describe the output the pointer may reach, for the native input device.
+
+    The compositor maps an absolute device's whole range across the whole
+    workspace, so a device ranged 0..65535 lets the pointer walk onto a monitor
+    the phone is not showing. Ranging it over this output's share of the
+    workspace confines it.
+
+    ``None`` keeps the legacy whole-desktop range: a launcher that cannot
+    establish the geometry must say so rather than guess one.
+    """
+    if not plasma_wayland() or not topology:
+        return None
+    modes = topology.get('modes') or []
+    connectors = topology.get('connectors') or []
+    if len(modes) != 1 or len(connectors) != 1:
+        return None
+    width, height = modes[0].get('width'), modes[0].get('height')
+    if type(width) is not int or type(height) is not int or width < 2 or height < 2:
+        return None
+    try:
+        measured = plasma_workspace_size(connectors[0])
+    except Exception:
+        return None
+    if not measured:
+        return None
+    output, workspace = measured['output'], measured['workspace']
+    # The device range maps proportionally from the workspace origin, so only
+    # an output starting there can be described as a sub-range. A phone showing
+    # a monitor to the right of another one would otherwise be offset by the
+    # compositor's own translation, which this device cannot express.
+    if output['x'] or output['y'] or workspace['left'] or workspace['top']:
+        return None
+    if output['width'] != width or output['height'] != height:
+        return None
+    if workspace['width'] < width or workspace['height'] < height:
+        return None
+    return '%dx%d/%dx%d' % (width, height, workspace['width'], workspace['height'])
+
+
 def native_topology():
     if plasma_wayland():
         return current_plasma_topology()
@@ -794,7 +835,8 @@ def run(prefix, bundle, restore_state, state_parent, duration, with_input=False,
                     native_input = subprocess.Popen([*(['/usr/bin/sudo', '-S', '-p', ''] if input_access == 'sudo' else []),
                         str(directory / 'uu-native-input'), '--user', pwd.getpwuid(os.getuid()).pw_name,
                         '--token-file', str(directory / 'input.token'), '--seconds', str(0 if continuous else min(duration + 60, 3600)),
-                        '--single-output', *(['--text-socket', str(text_socket)] if text_socket is not None else []),
+                        pointer_scope(topology) or '--single-output',
+                        *(['--text-socket', str(text_socket)] if text_socket is not None else []),
                         *(['--settings-file', str(Path.home() / '.config/uurb/input-settings.json')]
                           if verified.get('native_input_settings_included') else [])],
                         stdin=subprocess.PIPE if password is not None else subprocess.DEVNULL,

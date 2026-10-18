@@ -20,6 +20,44 @@ def fixture():
                               scale=1.25, rotation=1, replicationSource=0)])
 
 
+class WorkspaceSizeTests(unittest.TestCase):
+    """The pointer scope needs the workspace span, not just the output size.
+
+    The compositor maps an absolute device's whole range over the whole
+    workspace, so a device that must not reach the second monitor has to be
+    ranged over this output's share of the workspace rectangle.
+    """
+
+    def test_workspace_union_and_selected_output(self):
+        outputs = [dict(name='eDP-1', enabled=True, rotation=1,
+                        size=dict(width=2560, height=1600), pos=dict(x=0, y=0)),
+                   dict(name='HDMI-A-1', enabled=True, rotation=1,
+                        size=dict(width=1920, height=1080), pos=dict(x=1707, y=0))]
+        measured = backend.plasma_workspace_size_from(outputs, 'eDP-1')
+        # The union, not the sum of widths: eDP-1 occupies 0..2560 and the
+        # 1920-wide HDMI starts at 1707, so the desktop spans 0..3627.
+        self.assertEqual(measured['workspace'], dict(left=0, top=0, width=3627, height=1600))
+        self.assertEqual(measured['output'], dict(x=0, y=0, width=2560, height=1600))
+        self.assertEqual(backend.plasma_workspace_size_from(outputs, 'HDMI-A-1')['output'],
+                         dict(x=1707, y=0, width=1920, height=1080))
+
+    def test_disabled_outputs_do_not_widen_the_workspace(self):
+        outputs = [dict(name='eDP-1', enabled=True, rotation=1,
+                        size=dict(width=2560, height=1600), pos=dict(x=0, y=0)),
+                   dict(name='HDMI-A-1', enabled=False, rotation=1,
+                        size=dict(width=1920, height=1080), pos=dict(x=2560, y=0))]
+        measured = backend.plasma_workspace_size_from(outputs, 'eDP-1')
+        self.assertEqual(measured['workspace']['width'], 2560)
+
+    def test_unknown_or_unreadable_layout_reports_nothing(self):
+        outputs = [dict(name='eDP-1', enabled=True, rotation=1,
+                        size=dict(width=2560, height=1600), pos=dict(x=0, y=0))]
+        self.assertIsNone(backend.plasma_workspace_size_from(outputs, 'DP-9'))
+        self.assertIsNone(backend.plasma_workspace_size_from([], 'eDP-1'))
+        self.assertIsNone(backend.plasma_workspace_size_from(
+            [dict(name='eDP-1', enabled=True, size=dict(width=2560, height=1600))], 'eDP-1'))
+
+
 class PlasmaTests(unittest.TestCase):
     def test_topology_query_does_not_register_accessibility_clients(self):
         previous = os.environ.get('QT_LINUX_ACCESSIBILITY_ALWAYS_ON')
