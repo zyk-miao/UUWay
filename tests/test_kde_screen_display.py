@@ -293,3 +293,58 @@ class BackendSelectionTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class RouterPendingTests(unittest.TestCase):
+    """``inspect`` must report a pending transaction on any output, not just 0.
+
+    UU asks the default output whether a protected window is open. While only
+    that guardian's own flag was reported, an apply on the second output made
+    the reply say "nothing pending", so the client skipped the confirmation
+    and the change rolled back under it.
+    """
+
+    def setUp(self):
+        import importlib
+        self.module = importlib.import_module('native_display_guardian')
+
+    @staticmethod
+    def _guardian(pending):
+        transaction = type('Transaction', (), {'pending': pending})()
+        return type('Guardian', (), {'transaction': transaction})()
+
+    def _router(self, pending_by_output):
+        router = self.module.DisplayRouter.__new__(self.module.DisplayRouter)
+        router.guardians = {index: self._guardian(pending)
+                            for index, pending in pending_by_output.items()}
+        asked = []
+
+        def request(payload):
+            asked.append(payload['op'])
+            return dict(serial=1, width=1920, height=1080, refresh=60, scale=1.0, pending=False,
+                        modes=[], monitors=[])
+
+        for index, guardian in router.guardians.items():
+            guardian.request = request
+        router.guardian = lambda index: router.guardians[index]
+        return router, asked
+
+    def test_inspect_reports_pending_on_any_output(self):
+        router, asked = self._router({0: None, 1: {'target': {}}})
+        answer = router.request({'version': 1, 'op': 'inspect'})
+        self.assertTrue(answer['pending'])
+        self.assertEqual(answer['pending_outputs'], [1])
+        # The per-guardian answer said False; the router must not trust it.
+        self.assertFalse(router.guardians[0].request({'op': 'inspect'})['pending'])
+        self.assertEqual(asked, ['inspect', 'inspect'])
+
+    def test_inspect_reports_no_pending_when_every_output_is_confirmed(self):
+        router, unused = self._router({0: None, 1: None})
+        answer = router.request({'version': 1, 'op': 'inspect'})
+        self.assertFalse(answer['pending'])
+        self.assertEqual(answer['pending_outputs'], [])
+
+    def test_a_second_output_is_refused_while_another_is_pending(self):
+        router, unused = self._router({0: {'target': {}}, 1: None})
+        with self.assertRaisesRegex(RuntimeError, 'Another output'):
+            router.request({'version': 1, 'op': 'apply', 'output': 1})

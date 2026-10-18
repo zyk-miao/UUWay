@@ -271,9 +271,10 @@ class DisplayRouter:
             # journal. Reporting only this guardian's flag told UU that a
             # protected window had already closed, so it skipped the
             # confirmation and the change rolled back under it.
-            pending = [item for item in self.guardians.values() if item.transaction.pending is not None]
+            pending = [index for index, item in self.guardians.items()
+                       if item.transaction.pending is not None]
             result['pending'] = bool(pending)
-            result['pending_outputs'] = sorted(self.guardians.index(item) for item in pending)
+            result['pending_outputs'] = sorted(pending)
         return result
 
     def expire(self):

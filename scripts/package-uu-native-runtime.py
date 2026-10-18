@@ -187,8 +187,22 @@ CONTRACT = dict(FAILURE_CONTRACT, schema_version=29, **PRESET_RECONFIGURE_FIELDS
 PRESET_INPUT_CONTRACT = INPUT_CONTRACT
 PINNED_MAIN_SCRIPTS = {('scripts/' + name): ('scripts/' + name) for name in (
     'uu-native-service.py', 'uu-native-trial.py', 'uu-native-capture-broker.py',
-    'probe-wayland-portal.py', 'mutter-direct-capture.py', 'native_runtime_state.py',
-    'native_display_confirmation.py', 'desktop_backend.py', 'package-uu-native-runtime.py')}
+    'uu-native-display-service.py', 'probe-wayland-portal.py', 'mutter-direct-capture.py',
+    'native_runtime_state.py', 'native_display_confirmation.py', 'desktop_backend.py',
+    'package-uu-native-runtime.py',
+    # Every local module the pinned entry points import has to travel with the
+    # bundle: the supervisor imports the display modules when it starts the
+    # guardian, and the guardian runs the compositor backend.  Resolving them
+    # from a system installation would silently pair a new bundle with old
+    # scripts -- and the guard at trial.py rejects exactly that, so the runtime
+    # would refuse to start rather than misbehave.
+    'native_display_config.py', 'native_display_topology.py', 'native_virtual_display.py',
+    'native_display_backend.py', 'native_display_guardian.py', 'kde_screen_display.py')}
+# Bundles that predate the KDE display backend carry the rest but not these.
+DISPLAY_BACKEND_SOURCES = ('scripts/native_display_config.py', 'scripts/native_display_topology.py',
+                           'scripts/native_virtual_display.py', 'scripts/native_display_backend.py',
+                           'scripts/native_display_guardian.py', 'scripts/kde_screen_display.py',
+                           'scripts/uu-native-display-service.py')
 # The supervisor applies the default cover from inside its immutable bundle.
 # Keep the artwork beside the pinned Python entrypoints so a source-only
 # repack cannot accidentally point a new service at a missing development
@@ -521,6 +535,13 @@ def verify(directory):
         if (contract not in (VIRTUAL_INPUT_CONTRACT, VAAPI_VIRTUAL_INPUT_CONTRACT) and
                 'scripts/mutter-direct-capture.py' not in manifest['files']):
             inputs.pop('scripts/mutter-direct-capture.py', None)
+        # The display catalogue and its KScreen backend arrived with the KDE
+        # display service.  The bridge imports them from inside its own bundle,
+        # so they belong beside the other pinned sources; a bundle built before
+        # them stays verifiable (it simply has no display backend to import).
+        for name in DISPLAY_BACKEND_SOURCES:
+            if name not in manifest['files']:
+                inputs.pop(name, None)
     if set(manifest['files']) != set(inputs):
         raise ValueError('Missing or unexpected bridge component')
     for name, expected in manifest['files'].items():

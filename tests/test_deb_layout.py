@@ -89,6 +89,44 @@ class ManifestCoverageTests(unittest.TestCase):
         self.assertEqual(sorted(shipped - script_closure(entries)), [],
                          "the manifest ships a script nothing reaches")
 
+    def test_pinned_bundle_scripts_are_import_closed(self):
+        """A bundle must not import a module it does not carry.
+
+        The pinned entry points resolve their local imports next to themselves,
+        so a module that is imported but not bundled is a runtime ImportError.
+        This already happened once: the bridge imported the display catalogue
+        and its KScreen backend, neither of which travelled with the bundle.
+        """
+        scripts = ROOT / "scripts"
+        stems = {path.stem.replace("-", "_"): path.name for path in scripts.glob("*.py")}
+        bundled = {posixpath.basename(name) for name in packager.PINNED_MAIN_SCRIPTS
+                   if name.startswith("scripts/")}
+
+        def references(name):
+            found = set()
+            for node in ast.walk(ast.parse((scripts / name).read_text())):
+                if isinstance(node, ast.Import):
+                    found.update(stems[a.name] for a in node.names if a.name in stems)
+                elif isinstance(node, ast.ImportFrom) and node.module in stems:
+                    found.add(stems[node.module])
+            found.discard(name)
+            return found
+
+        seen, pending = set(), sorted(bundled)
+        while pending:
+            name = pending.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            pending.extend(references(name) - seen)
+        self.assertEqual(sorted(seen - bundled), [],
+                         "the bundle imports a module it does not ship")
+
+    def test_a_bundle_predating_the_display_backend_stays_verifiable(self):
+        """Old immutable bundles must stay reusable for update and rollback."""
+        for name in packager.DISPLAY_BACKEND_SOURCES:
+            self.assertIn(name, packager.PINNED_MAIN_SCRIPTS, name)
+
     def test_service_templates_match_the_unit_names_the_installer_writes(self):
         source = (ROOT / "scripts/install-uu-native-service.py").read_text()
         self.assertIn("('text', 'display', 'bridge')", source)
