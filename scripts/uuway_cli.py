@@ -1392,22 +1392,28 @@ def command_doctor(args):
     check('ok' if session == 'wayland' and ('GNOME' in desktop or plasma_wayland()) else 'fail',
           'Wayland 桌面会话', f'{session or "?"} / {desktop or "?"}')
     if plasma_wayland():
-        # Separates "the probe failed" from "the layout is unsupported": the
-        # native input layer accepts exactly one enabled output, and reporting a
-        # multi-output desktop as an unavailable tool sends users the wrong way.
+        # Report which output the worker would select. A second monitor is a
+        # choice now, not a failure, so the probe distinguishes a broken
+        # kscreen-doctor from a layout that has no usable origin output.
         topology = ctx.probe(['kscreen-doctor', '-j'])
-        enabled = None
+        enabled = chosen = None
         if topology.returncode == 0:
             with contextlib.suppress(ValueError, TypeError, AttributeError):
-                enabled = len([item for item in json.loads(topology.stdout).get('outputs', [])
-                               if item.get('enabled')])
+                parsed = json.loads(topology.stdout)
+                enabled = len([item for item in parsed.get('outputs', []) if item.get('enabled')])
+                from desktop_backend import plasma_topology
+                chosen = plasma_topology(parsed)['connectors'][0]
         if enabled is None:
             check('fail', 'KDE 显示拓扑', 'kscreen-doctor -j 不可用或输出无法解析')
+        elif chosen is None:
+            check('fail', 'KDE 显示拓扑',
+                  '没有位于原点的可用输出；请把要串流的显示器设为主屏，并保持未镜像、未旋转')
         elif enabled == 1:
-            check('ok', 'KDE 单显示器拓扑（远程修改显示模式不可用）')
+            check('ok', 'KDE 显示拓扑', f'串流目标：{chosen}（远程修改显示模式不可用）')
         else:
-            check('fail', 'KDE 单显示器拓扑',
-                  f'检测到 {enabled} 个已启用输出；原生输入当前只支持 1 个，请先断开副屏')
+            check('ok', 'KDE 显示拓扑',
+                  f'检测到 {enabled} 个已启用输出，串流目标：{chosen}；'
+                  f'远端只能看到这一块屏（远程修改显示模式不可用）')
     try:
         backend = select_backend(ctx)
     except SetupError as error:
