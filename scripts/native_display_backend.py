@@ -119,7 +119,15 @@ class NoVirtualDisplays:
     def _refuse(self, *unused, **ignored):
         raise NotImplementedError('KDE 后端不支持虚拟显示器')
 
-    create = remove = release_all = session_state = _refuse
+    # Releasing is what cleanup runs on every shutdown; with no virtual
+    # displays there is nothing to release, and raising here would record a
+    # cleanup failure that blocks the next start.
+    def release_all(self):
+        # Cleanup runs this on every shutdown and the daemon expands the reply,
+        # so report the empty set rather than raising or returning None.
+        return dict(released=[], count=0)
+
+    create = remove = session_state = _refuse
     set_output = ioctl = bind_screen_owner = _refuse
 
 

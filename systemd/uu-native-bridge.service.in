@@ -18,7 +18,7 @@ NotifyAccess=main
 # portal paths need these values even when UU is launched by systemd.
 Environment=XDG_RUNTIME_DIR=%t
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
-ExecStart=/usr/bin/python3 "@ROOT@/scripts/uu-native-service.py" --config "%h/.config/uurb/native-runtime.json"@DISPLAY_POLICY@@DISPLAY_RECONFIGURE@"
+ExecStart=/usr/bin/python3 "@ROOT@/scripts/uu-native-service.py" --config "%h/.config/uurb/native-runtime.json"@DISPLAY_POLICY@@DISPLAY_RECONFIGURE@
 Restart=on-failure
 RestartSec=10
 WatchdogSec=30

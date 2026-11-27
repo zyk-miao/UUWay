@@ -40,6 +40,25 @@ class ServiceLifecycleTests(unittest.TestCase):
             service.run(path)
             launch.assert_called_once()
 
+    def test_plasma_accepts_the_installed_remote_reconfigure_option(self):
+        # The installer passes --allow-display-reconfigure on every desktop.
+        # Plasma answers those requests through KScreen, so the supervisor must
+        # not reject its own installed command line at startup.
+        def worker(*args, **kwargs):
+            signal.raise_signal(signal.SIGTERM)
+
+        with self.fixture(worker, {'native_display_included': True}) as (path, launch, event, notify), \
+                patch.object(service, 'plasma_wayland', return_value=True):
+            service.run(path, False, True)
+            launch.assert_called_once()
+
+    def test_plasma_rejects_an_exclusive_display_session(self):
+        with self.fixture(lambda *args, **kwargs: None) as (path, launch, event, notify), \
+                patch.object(service, 'plasma_wayland', return_value=True):
+            with self.assertRaises(ValueError):
+                service.run(path, True, True)
+            launch.assert_not_called()
+
     @contextlib.contextmanager
     def fixture(self, worker, verified=None):
         with tempfile.TemporaryDirectory() as temporary:
