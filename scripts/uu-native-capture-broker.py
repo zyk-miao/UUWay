@@ -345,6 +345,17 @@ def producer_failure(log):
     return result
 
 
+def direct_producer_available():
+    """Whether a known connector can be captured without the portal.
+
+    The direct producer speaks org.gnome.Mutter.ScreenCast, which KDE does not
+    provide. On Plasma it fails before the first buffer and UU then falls back
+    to duplicating its own Wine window, so the portal path must stay in use
+    there even when the connector name is known.
+    """
+    return not plasma_wayland()
+
+
 def producer_command(restore_state, channel, duration, cursor_mode, cursor_fd=None, status_fd=None,
                      capture_binary=None, connector=None):
     if cursor_mode not in ('embedded', 'hidden', 'metadata', 'composited'):
@@ -654,7 +665,7 @@ def run(path, restore_state, duration=3600, cursor_mode='embedded', cursor_path=
             status_channel = FirstFrameStatus()
             cursor_fd = cursor.fd if cursor and cursor_mode in ('metadata', 'composited') else None
             inherited = (connection.fileno(), status_channel.writer.fileno()) + ((cursor_fd,) if cursor_fd is not None else ())
-            connector = monitor['connector'] if monitor else None
+            connector = monitor['connector'] if monitor and direct_producer_available() else None
             producer = subprocess.Popen(producer_command(restore_state, connection.fileno(), duration, cursor_mode,
                 cursor_fd, status_channel.writer.fileno(), capture_binary, connector), pass_fds=inherited,
                 stdout=log, stderr=log, start_new_session=True)
@@ -912,7 +923,7 @@ def run_multi(path, restore_state, duration=3600, cursor_mode='embedded', cursor
             # may request consent again after a mode change. Retrying it here
             # left the primary track waiting for a dialog while secondary
             # tracks already used explicit Mutter sources.
-            connector = monitor['connector'] if monitor else None
+            connector = monitor['connector'] if monitor and direct_producer_available() else None
             try:
                 producer = subprocess.Popen(producer_command(restore_state, candidate.fileno(), duration,
                     cursor_mode, cursor_fd, status_channel.writer.fileno(), capture_binary, connector),

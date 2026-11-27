@@ -26,9 +26,14 @@ class BrokerCleanupTests(unittest.TestCase):
             endpoint = directory / 'capture.sock'
             broker.state_tools.write_private(directory / 'restore.json', {})
             with tempfile.TemporaryFile() as output:
+                # This case documents the direct (Mutter) two-track path, so
+                # the fixture must not inherit a Plasma session: on Plasma a
+                # known connector deliberately selects the portal producer.
+                environment = dict(os.environ, XDG_CURRENT_DESKTOP='GNOME',
+                                   XDG_SESSION_TYPE='wayland')
                 process = subprocess.Popen(['/usr/bin/python3',
                     str(root / 'tests/probes/native_capture_reset_fixture.py'),
-                    str(directory), '--multi'], stdout=output, stderr=output)
+                    str(directory), '--multi'], stdout=output, stderr=output, env=environment)
                 peers = []
 
                 def connect(index):
@@ -384,6 +389,21 @@ class BrokerCleanupTests(unittest.TestCase):
     def test_continuous_capture_reaches_portal_without_hourly_cutoff(self):
         command = broker.producer_command(Path('/private/state.json'), 7, 0, 'metadata', 8)
         self.assertEqual(command[command.index('--duration-seconds') + 1], '0')
+
+    def test_plasma_keeps_the_portal_producer_even_with_a_known_connector(self):
+        # KDE has no org.gnome.Mutter.ScreenCast. A direct producer there exits
+        # before the first buffer and UU falls back to duplicating its own Wine
+        # window, which is the black picture users reported.
+        with patch.object(broker, 'plasma_wayland', return_value=True):
+            self.assertFalse(broker.direct_producer_available())
+        with patch.object(broker, 'plasma_wayland', return_value=False):
+            self.assertTrue(broker.direct_producer_available())
+        portal = broker.producer_command(Path('/private/state.json'), 7, 0, 'metadata', 8)
+        self.assertTrue(portal[1].endswith('probe-wayland-portal.py'))
+        direct = broker.producer_command(Path('/private/state.json'), 7, 0, 'metadata', 8,
+                                         capture_binary=Path('/pinned/uu-pipewire-native-probe'), connector='HDMI-A-1')
+        self.assertTrue(direct[1].endswith('mutter-direct-capture.py'))
+        self.assertEqual(direct[direct.index('--connector') + 1], 'HDMI-A-1')
 
     def test_each_new_producer_receives_the_selected_cursor_policy(self):
         for policy in ('embedded', 'hidden'):
