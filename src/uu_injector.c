@@ -113,14 +113,23 @@ static int inject_library(DWORD process_id, const wchar_t *dll_path)
 static int native_ready(DWORD pid, const WCHAR *path)
 {
     HMODULE local = LoadLibraryExW(path, NULL, DONT_RESOLVE_DLL_REFERENCES);
-    if (!local) return 1;
+    if (!local) {
+        fwprintf(stderr, L"native_ready: LoadLibraryExW failed: %lu path=%ls\n", GetLastError(), path);
+        return 1;
+    }
     FARPROC ready = GetProcAddress(local, "UurbNativeInputReady");
     uintptr_t offset = ready ? (uintptr_t)ready - (uintptr_t)local : 0;
     FreeLibrary(local);
-    if (!offset) return 1;
+    if (!offset) {
+        fwprintf(stderr, L"native_ready: UurbNativeInputReady export missing\n");
+        return 1;
+    }
     MODULEENTRY32W entry = {.dwSize = sizeof(entry)};
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-    if (snapshot == INVALID_HANDLE_VALUE) return 1;
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        fwprintf(stderr, L"native_ready: module snapshot failed: %lu\n", GetLastError());
+        return 1;
+    }
     uintptr_t address = 0;
     if (Module32FirstW(snapshot, &entry)) do {
         if (!_wcsicmp(entry.szExePath, path) && offset < entry.modBaseSize) {
@@ -128,10 +137,16 @@ static int native_ready(DWORD pid, const WCHAR *path)
         }
     } while (Module32NextW(snapshot, &entry));
     CloseHandle(snapshot);
-    if (!address) return 1;
+    if (!address) {
+        fwprintf(stderr, L"native_ready: module not found in pid %lu path=%ls\n", pid, path);
+        return 1;
+    }
     HANDLE process = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
                                   PROCESS_VM_READ | PROCESS_VM_WRITE, FALSE, pid);
-    if (!process) return 1;
+    if (!process) {
+        fwprintf(stderr, L"native_ready: OpenProcess failed: %lu\n", GetLastError());
+        return 1;
+    }
     int result = 1;
     ULONGLONG deadline = GetTickCount64() + 5000;
     while (GetTickCount64() < deadline) {

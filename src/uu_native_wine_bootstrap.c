@@ -100,7 +100,25 @@ static DWORD named_process_pid(const WCHAR *name)
 static DWORD server_pid(void) { return named_process_pid(L"GameViewerServer.exe"); }
 static DWORD service_pid(void) { return named_process_pid(L"GameViewerService.exe"); }
 
-static DWORD attach_input(const WCHAR *folder, DWORD pid)
+/* Wait for the UU server to finish its early startup before injecting.
+ *
+ * Wine 11 can lose the server's initial thread when remote injection overlaps
+ * its crashpad process startup, which makes the injection fail and leaves the
+ * bridge without input. This is a conservative timing workaround, not a
+ * readiness claim: the hook and the server liveness checks still have to pass.
+ * Returns ERROR_CANCELLED when shutdown was requested, ERROR_PROCESS_ABORTED
+ * when the server exited, and ERROR_SUCCESS once the grace period elapsed. */
+static DWORD settle_server(HANDLE process, HANDLE stop, DWORD milliseconds)
+{
+    HANDLE handles[] = {stop, process};
+    DWORD result = WaitForMultipleObjects(2, handles, FALSE, milliseconds);
+    if (result == WAIT_OBJECT_0) return ERROR_CANCELLED;
+    if (result == WAIT_OBJECT_0 + 1) return ERROR_PROCESS_ABORTED;
+    if (result == WAIT_TIMEOUT) return ERROR_SUCCESS;
+    return GetLastError();
+}
+
+static DWORD attach_input(const WCHAR *folder, DWORD pid, DWORD timeout_ms)
 {
     WCHAR executable[32768], command[32768];
     if (wcslen(folder) > 15000) return ERROR_INVALID_PARAMETER;
@@ -108,14 +126,65 @@ static DWORD attach_input(const WCHAR *folder, DWORD pid)
     swprintf(command, 32768, L"\"%ls\" \"%lsnative-input-bridge.dll\" --native-pid %lu", executable, folder, pid);
     STARTUPINFOW startup = {.cb = sizeof(startup)};
     PROCESS_INFORMATION child = {0};
-    if (!CreateProcessW(executable, command, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &child))
-        return GetLastError();
+    /* Capture the injector's own diagnostics: it reports OpenProcess,
+     * VirtualAllocEx, CreateRemoteThread and LoadLibraryW failures on stderr,
+     * and without them a bare exit code cannot be acted on. */
+    SECURITY_ATTRIBUTES inherit = {.nLength = sizeof(inherit), .bInheritHandle = TRUE};
+    WCHAR log_path[32768];
+    swprintf(log_path, 32768, L"%lsinjector.log", folder);
+    HANDLE log = CreateFileW(log_path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             &inherit, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (log != INVALID_HANDLE_VALUE) {
+        startup.dwFlags |= STARTF_USESTDHANDLES;
+        startup.hStdOutput = log;
+        startup.hStdError = log;
+        startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    }
+    /* Pass the bundle directory explicitly: inheriting the bootstrap's
+     * working directory can leave the injector unable to resolve its own
+     * dependencies, which shows up as a silent exit with no diagnostics. */
+    BOOL started = CreateProcessW(executable, command, NULL, NULL, log != INVALID_HANDLE_VALUE,
+                                  0, NULL, folder, &startup, &child);
+    DWORD create_error = started ? 0 : GetLastError();
+    if (log != INVALID_HANDLE_VALUE) CloseHandle(log);
+    {
+        WCHAR diag[32768], line[256];
+        swprintf(diag, 32768, L"%lsinjector.log", folder);
+        HANDLE d = CreateFileW(diag, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (d != INVALID_HANDLE_VALUE) {
+            int n = swprintf(line, 256, L"started=%d pid=%lu err=%lu\n",
+                             started, started ? child.dwProcessId : 0, create_error);
+            DWORD written = 0;
+            WriteFile(d, line, (DWORD)(n * sizeof(WCHAR)), &written, NULL);
+            CloseHandle(d);
+        }
+    }
+    if (!started) {
+        WCHAR diag[32768], line[256];
+        swprintf(diag, 32768, L"%lsinjector.log", folder);
+        HANDLE d = CreateFileW(diag, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (d != INVALID_HANDLE_VALUE) {
+            int n = swprintf(line, 256, L"CreateProcess failed=%lu exe=%ls\n", create_error, executable);
+            DWORD written = 0;
+            WriteFile(d, line, (DWORD)(n * sizeof(WCHAR)), &written, NULL);
+            CloseHandle(d);
+        }
+        return create_error;
+    }
     DWORD code = ERROR_TIMEOUT;
-    if (WaitForSingleObject(child.hProcess, 18000) == WAIT_OBJECT_0) GetExitCodeProcess(child.hProcess, &code);
-    else TerminateProcess(child.hProcess, ERROR_TIMEOUT);
+    if (WaitForSingleObject(child.hProcess, timeout_ms) == WAIT_OBJECT_0) {
+        GetExitCodeProcess(child.hProcess, &code);
+    } else {
+        TerminateProcess(child.hProcess, ERROR_TIMEOUT);
+        WaitForSingleObject(child.hProcess, 5000);
+    }
     CloseHandle(child.hThread); CloseHandle(child.hProcess);
     return code;
 }
+
+#include "uu_native_input_startup.h"
 
 /* Login uses the same documented Windows service bootstrap as the runtime,
  * without capture hooks, registry changes or account access. Recent UU builds
@@ -300,7 +369,7 @@ int wmain(int argc, WCHAR **argv)
          * the existing input path. */
         DWORD attached_service = 0;
         if (gui.dwProcessId) {
-            DWORD hook_status = attach_input(folder, gui.dwProcessId);
+            DWORD hook_status = attach_input(folder, gui.dwProcessId, INPUT_DIAGNOSTIC_TIMEOUT_MS);
             event("native_gui_hook_ready", hook_status);
         }
         DWORD attached = 0;
@@ -309,7 +378,7 @@ int wmain(int argc, WCHAR **argv)
             if (WaitForSingleObject(input.hProcess, 0) == WAIT_OBJECT_0) { status = ERROR_BROKEN_PIPE; break; }
             DWORD service = service_pid();
             if (service && service != attached_service) {
-                DWORD hook_status = attach_input(folder, service);
+                DWORD hook_status = attach_input(folder, service, INPUT_DIAGNOSTIC_TIMEOUT_MS);
                 event("native_service_hook_ready", hook_status);
                 if (!hook_status) attached_service = service;
             }
@@ -320,7 +389,29 @@ int wmain(int argc, WCHAR **argv)
             }
             missing_since = GetTickCount64();
             if (target == attached) continue;
-            status = attach_input(folder, target);
+            /* Let the server's crashpad startup settle before creating remote
+             * threads. Hold the process handle through injection so this PID
+             * cannot be recycled underneath us, and keep shutdown responsive
+             * during the grace period. */
+            {
+                /* Record what the hook is about to target: a PID of 0 or a
+                 * duplicate-name ambiguity is invisible in the exit code. */
+                WCHAR diag[32768], line[256];
+                swprintf(diag, 32768, L"%lsinjector.log", folder);
+                HANDLE d = CreateFileW(diag, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                       NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (d != INVALID_HANDLE_VALUE) {
+                    int n = swprintf(line, 256, L"target=%lu\n", target);
+                    DWORD written = 0;
+                    WriteFile(d, line, (DWORD)(n * sizeof(WCHAR)), &written, NULL);
+                    CloseHandle(d);
+                }
+            }
+            HANDLE target_process = OpenProcess(SYNCHRONIZE, FALSE, target);
+            if (!target_process) { status = GetLastError(); break; }
+            status = hook_server_input(folder, target, target_process, stop);
+            CloseHandle(target_process);
+            if (status == ERROR_CANCELLED) { status = 0; break; }
             event("native_input_hook_ready", status);
             if (status) break;
             attached = target;
