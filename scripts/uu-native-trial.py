@@ -22,6 +22,7 @@ import signal
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -29,7 +30,9 @@ import uuid
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from uuway_platform import wine_directory
+from desktop_backend import plasma_wayland, current_plasma_topology, plasma_workspace_size
 WINE = str(wine_directory() / 'wine')
 WINESERVER = str(wine_directory() / 'wineserver')
 spec = importlib.util.spec_from_file_location('native_bundle', ROOT / 'scripts/package-uu-native-runtime.py')
@@ -611,6 +614,68 @@ def winpath(path):
     return 'Z:' + str(path.resolve()).replace('/', '\\')
 
 
+UU_VERSION_DIRECTORY = re.compile(r'[0-9]{1,5}(?:\.[0-9]{1,5}){3}')
+
+
+def uu_program_directory(app):
+    """The directory holding UU's server payload.
+
+    UU's own updater renames the live ``bin`` to ``<old-version>`` and unpacks
+    the new payload into ``<new-version>``, meaning to rename that back to
+    ``bin`` afterwards. Under Wine the last step can be skipped, which leaves
+    no ``bin`` at all and makes every ``bin/...`` path this module uses
+    disappear even though UU is perfectly runnable.
+
+    A real ``bin`` directory belongs to UU and is authoritative. The ``bin``
+    symlink this module installs is not: after another update it still points
+    at the previous payload, so the newest version directory wins instead. A
+    real ``bin`` without the server means a half-finished install, which is
+    reported rather than papered over.
+    """
+    bin_dir = app / 'bin'
+    if bin_dir.exists() and not bin_dir.is_symlink():
+        if (bin_dir / 'GameViewerServer.exe').is_file():
+            return bin_dir
+        raise RuntimeError('UU bin exists but has no server payload: ' + str(bin_dir))
+    candidates = []
+    try:
+        for entry in app.iterdir():
+            if entry.is_symlink() or not entry.is_dir() or not UU_VERSION_DIRECTORY.fullmatch(entry.name):
+                continue
+            if (entry / 'GameViewerServer.exe').is_file():
+                candidates.append(entry)
+    except OSError:
+        candidates = []
+    if not candidates:
+        raise RuntimeError('Official UU program directory not found: neither bin/ nor a <version>/ payload exists')
+    return max(candidates, key=lambda item: tuple(int(part) for part in item.name.split('.')))
+
+
+def ensure_program_entrypoint(app):
+    """Make ``app/bin`` exist, restoring the link UU's updater failed to create.
+
+    Everything else here addresses components through ``bin/``, and the same
+    directory carries the loader links this module installs, so keeping that
+    name stable is what makes an interrupted UU update recoverable instead of
+    fatal. The link is relative to survive moving the prefix.
+    """
+    program = uu_program_directory(app)
+    entrypoint = app / 'bin'
+    # Already aimed at the current payload: leave it alone so a restart does
+    # not churn the link (and log the repair) on every start.
+    if entrypoint.is_symlink() and entrypoint.readlink() == Path(program.name):
+        return entrypoint
+    if program == entrypoint:
+        return program
+    if entrypoint.is_symlink():
+        entrypoint.unlink()
+    elif entrypoint.exists():
+        raise RuntimeError('UU bin exists but has no server payload: ' + str(entrypoint))
+    entrypoint.symlink_to(program.name)
+    event('uu_program_entrypoint_restored', target=program.name)
+    return entrypoint
+
+
 def boot_events(path, cursor=None):
     if not path.exists():
         return []
@@ -884,6 +949,9 @@ def recover_interrupted(prefix, state_parent):
         env.pop('UURB_CURSOR_PRESENTATION', None)
     if prefix_processes(prefix):
         raise RuntimeError('Recovery requires the owned prefix to remain idle')
+    # Repairing the entrypoint writes into UU's directory, so it happens only
+    # after the prefix is known to be idle.
+    ensure_program_entrypoint(app)
     event('native_runtime_recovery_started')
     failures = cleanup_trial(None, None, env, directory, arguments, arguments[5], created, recovery_only=True)
     report = state_tools.read_private(directory / 'cleanup.json')
@@ -892,10 +960,52 @@ def recover_interrupted(prefix, state_parent):
     event('native_runtime_recovery_finished')
 
 
+def pointer_scope(topology):
+    """Describe the output the pointer may reach, for the native input device.
+
+    The compositor maps an absolute device's whole range across the whole
+    workspace, so a device ranged 0..65535 lets the pointer walk onto a monitor
+    the phone is not showing. Ranging it over this output's share of the
+    workspace confines it.
+
+    ``None`` keeps the legacy whole-desktop range: a launcher that cannot
+    establish the geometry must say so rather than guess one.
+    """
+    if not plasma_wayland() or not topology:
+        return None
+    modes = topology.get('modes') or []
+    connectors = topology.get('connectors') or []
+    if len(modes) != 1 or len(connectors) != 1:
+        return None
+    width, height = modes[0].get('width'), modes[0].get('height')
+    if type(width) is not int or type(height) is not int or width < 2 or height < 2:
+        return None
+    try:
+        measured = plasma_workspace_size(connectors[0])
+    except Exception:
+        return None
+    if not measured:
+        return None
+    output, workspace = measured['output'], measured['workspace']
+    # The device range maps proportionally from the workspace origin, so only
+    # an output starting there can be described as a sub-range. A phone showing
+    # a monitor to the right of another one would otherwise be offset by the
+    # compositor's own translation, which this device cannot express.
+    if output['x'] or output['y'] or workspace['left'] or workspace['top']:
+        return None
+    if output['width'] != width or output['height'] != height:
+        return None
+    if workspace['width'] < width or workspace['height'] < height:
+        return None
+    return '%dx%d/%dx%d' % (width, height, workspace['width'], workspace['height'])
+
+
 def native_topology():
     from native_desktop import backend_name, hyprland_topology
     if backend_name() == 'hyprland':
         return hyprland_topology()
+    if plasma_wayland():
+        return current_plasma_topology()
     # Use the distribution Python owning dbus, independent of the caller's
     # virtualenv. Output only display geometry, never monitor serial numbers.
     # Track the origin output that the portal session captures.  Additional
@@ -1157,6 +1267,7 @@ def run(prefix, bundle, restore_state, state_parent, duration, with_input=False,
         raise RuntimeError('The selected prefix is busy; no existing Wine process will be stopped')
     app = prefix / 'drive_c/Program Files/Netease/GameViewer'
     gui = app / 'GameViewer.exe'
+    ensure_program_entrypoint(app)
     if not (prefix / 'system.reg').is_file():
         raise RuntimeError('An existing installed UU prefix is required')
     state_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1279,7 +1390,8 @@ def run(prefix, bundle, restore_state, state_parent, duration, with_input=False,
                     native_input = subprocess.Popen([*(['/usr/bin/sudo', '-S', '-p', ''] if input_access == 'sudo' else []),
                         str(directory / 'uu-native-input'), '--user', pwd.getpwuid(os.getuid()).pw_name,
                         '--token-file', str(directory / 'input.token'), '--seconds', str(0 if continuous else min(duration + 60, 3600)),
-                        '--single-output', *(['--text-socket', str(text_socket)] if text_socket is not None else []),
+                        pointer_scope(topology) or '--single-output',
+                        *(['--text-socket', str(text_socket)] if text_socket is not None else []),
                         *(['--settings-file', str(Path.home() / '.config/uurb/input-settings.json')]
                           if verified.get('native_input_settings_included') else [])],
                         stdin=subprocess.PIPE if password is not None else subprocess.DEVNULL,

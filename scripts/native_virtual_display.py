@@ -15,7 +15,13 @@ import tempfile
 import time
 
 from native_display_topology import SelectedMutterDisplay, planned_topology
-from native_display_config import MAX_REFRESH_HZ
+
+# Virtual outputs are created through Mutter and reach UU over the IDD control
+# channel, whose mode tuples carry a 16-bit millihertz rate worth of headroom
+# but whose consumers were only ever tested to 144 Hz.  Keep that bound here
+# rather than inheriting the physical-display ceiling: a virtual panel that
+# claims 300 Hz would be a promise nothing downstream can keep.
+MAX_VIRTUAL_REFRESH_HZ = 144
 
 SC = 'org.gnome.Mutter.ScreenCast'
 SC_PATH = '/org/gnome/Mutter/ScreenCast'
@@ -34,9 +40,9 @@ def validate_modes(modes):
                 any(type(value) is not int for value in mode)):
             raise ValueError(f'Invalid virtual mode tuple at index {index}')
         if (any(not 320 <= value <= 4096 or value % 2 for value in mode[:2]) or
-                not 1 <= mode[2] <= MAX_REFRESH_HZ):
+                not 1 <= mode[2] <= MAX_VIRTUAL_REFRESH_HZ):
             raise ValueError(f'Unsupported virtual mode at index {index}: '
-                             f'{mode[0]}x{mode[1]}@{mode[2]} (maximum {MAX_REFRESH_HZ} Hz)')
+                             f'{mode[0]}x{mode[1]}@{mode[2]} (maximum {MAX_VIRTUAL_REFRESH_HZ} Hz)')
         if tuple(mode) not in result:
             result.append(tuple(mode))
     return result

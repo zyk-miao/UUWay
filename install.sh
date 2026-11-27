@@ -31,7 +31,7 @@ cursor_mode=metadata
 packages=(build-essential gcc-mingw-w64-x86-64 meson ninja-build pkg-config jq curl git ripgrep
           libjson-c-dev libx11-dev libxfixes-dev libpipewire-0.3-dev libspa-0.2-dev libvulkan-dev glslang-tools
           libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libfcitx5core-dev libfcitx5utils-dev
-          libei-dev fcitx5-modules-dev xvfb xclip python3-gi python3-dbus gir1.2-gtk-3.0 gir1.2-atspi-2.0
+          libei-dev fcitx5-modules-dev xvfb xclip python3-gi python3-dbus gir1.2-gtk-3.0 gir1.2-atspi-2.0 gir1.2-ayatanaappindicator3-0.1
           libavcodec-dev libavutil-dev libswscale-dev libva-dev libva-utils libwine-dev)
 
 usage() {
@@ -124,6 +124,9 @@ step_title 1 "检查环境并安装依赖"
 ((EUID != 0)) || die "请不要用 sudo 或 root 运行；脚本会在需要时自己调用 sudo。"
 # shellcheck source=/dev/null
 . /etc/os-release
+if [[ "${ID:-}" == manjaro ]]; then
+    die "Manjaro 请使用 AUR 包 uuway-git；本脚本用 apt/dpkg 安装 WineHQ 与构建依赖，不会在 Manjaro 上运行 apt。"
+fi
 command -v apt-get >/dev/null && command -v dpkg-query >/dev/null ||
     die "源码安装脚本需要 apt；当前系统请使用原生包，见 docs/linux-packages.md。"
 if [[ "${ID:-}" == ubuntu && ("${VERSION_ID:-}" == 24.04 || "${VERSION_ID:-}" == 26.04) ]]; then

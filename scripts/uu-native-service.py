@@ -10,10 +10,13 @@ import shlex
 import signal
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from desktop_backend import plasma_wayland
 spec = importlib.util.spec_from_file_location('native_service_trial', ROOT / 'scripts/uu-native-trial.py')
 trial = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(trial)
@@ -496,7 +499,8 @@ class DesktopImageMapping:
         image = self.image()
         if image is None:
             return False
-        environment = dict(os.environ, WINEPREFIX=str(self.prefix), WINEDEBUG='-all')
+        environment = dict(os.environ, WINEPREFIX=str(self.prefix), WINEDEBUG='-all',
+                           WINEDLLOVERRIDES='mscoree,mshtml=')
         key = r'HKCU\Control Panel\Desktop'
         try:
             for name, value in (('Wallpaper', trial.winpath(image)),
@@ -559,6 +563,8 @@ def text_endpoint(config, config_directory):
 
 
 def run(config_path, preserve_display_session=False, allow_display_reconfigure=False):
+    if plasma_wayland() and (preserve_display_session or allow_display_reconfigure):
+        raise ValueError('KDE display reconfiguration has no rollback backend')
     trial.private_directory(config_path.parent)
     config = trial.state_tools.read_private(config_path)
     names = {'schema', 'prefix', 'bundle', 'restore_state', 'state_parent', 'text_socket', 'cursor_mode'}
@@ -579,8 +585,8 @@ def run(config_path, preserve_display_session=False, allow_display_reconfigure=F
     # console survived in JSON but never reached HKCU after a restart.
     apply_desktop_image(Path(config['prefix']), config_path.parent)
     # Expose the native display catalogue to UU so its mode list stays
-    # complete.  The native bridge is read-only by default; only an explicit
-    # opt-in enables remote writes to Mutter.
+    # complete.  This is the endpoint UU enumerates monitors and outputs from;
+    # which compositor sits behind it is the display service's business.
     display_socket = (Path(config['state_parent']) / 'display.sock'
                       if verified.get('native_display_included') else None)
     preserve_display_session = bool(preserve_display_session and allow_display_reconfigure)

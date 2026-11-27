@@ -46,14 +46,19 @@ class FakeBackend:
 
 
 class DisplayTests(unittest.TestCase):
-    def test_144_hz_current_mode_remains_visible_and_selectable(self):
+    def test_high_refresh_current_mode_remains_visible_and_selectable(self):
+        # The ceiling has to clear real gaming panels: at 144 Hz a 165 Hz panel
+        # failed the catalogue, and the bridge then fell back to one output
+        # instead of reporting why.
         data = copy.deepcopy(reply())
         modes = data[1][0][1]
-        modes[0] = ('1080p144', 1920, 1080, 144., 1., [1., 2.], {'is-current': True})
+        modes[0] = ('1600p165', 2560, 1600, 165., 1., [1., 2.], {'is-current': True})
         state = display.decode_state(data)
-        self.assertEqual(display.choose(state, 1920, 1080, 144)['refresh'], 144.)
-        self.assertEqual(display.decode_monitors(data)[0]['refresh'], 144.)
-        modes[0] = ('1080p145', 1920, 1080, 145., 1., [1.], {'is-current': True})
+        self.assertEqual(display.choose(state, 2560, 1600, 165)['refresh'], 165.)
+        self.assertEqual(display.decode_monitors(data)[0]['refresh'], 165.)
+        modes[0] = ('1080p300', 1920, 1080, 300., 1., [1.], {'is-current': True})
+        display.decode_state(data)
+        modes[0] = ('1080p301', 1920, 1080, 301., 1., [1.], {'is-current': True})
         with self.assertRaises(ValueError):
             display.decode_state(data)
 

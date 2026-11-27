@@ -35,6 +35,7 @@ import uuway_platform as platform  # noqa: E402
 import uuway_installer  # noqa: E402
 import uuway_wine_archive  # noqa: E402
 from native_desktop import backend_name, HyprlandDisplay  # noqa: E402
+from desktop_backend import plasma_wayland  # noqa: E402
 
 PYTHON = '/usr/bin/python3'
 WINE_DIR = platform.wine_directory()
@@ -271,12 +272,18 @@ def check_environment(ctx):
     if (release.get('ID'), release.get('VERSION_ID')) in (('ubuntu', '24.04'), ('ubuntu', '26.04')):
         ok(release.get('PRETTY_NAME', 'Ubuntu'))
     else:
-        warn(f'当前系统：{release.get("PRETTY_NAME", "未知")}；跨发行版包仍需 GNOME Wayland 真机验证。')
+        if platform.is_arch():
+            ok(f'{release.get("PRETTY_NAME", "Arch/Manjaro")}（原生包构建）')
+        else:
+            warn(f'当前系统：{release.get("PRETTY_NAME", "未知")}；跨发行版包仍需真机验证。')
     session = os.environ.get('XDG_SESSION_TYPE', '')
     desktop = os.environ.get('XDG_CURRENT_DESKTOP', '')
-    if session != 'wayland' or ('GNOME' not in desktop and backend_name() != 'hyprland'):
-        raise SetupError(f'请在 GNOME Wayland 或 Hyprland 会话里运行（当前会话：{session or "未知"} / {desktop or "未知"}）。')
-    if backend_name() == 'hyprland':
+    if plasma_wayland():
+        ok('KDE Plasma Wayland（KScreen 显示后端）')
+    elif session != 'wayland' or ('GNOME' not in desktop and backend_name() != 'hyprland'):
+        raise SetupError(f'请在 GNOME Wayland、KDE Plasma Wayland 或 Hyprland 会话里运行'
+                         f'（当前会话：{session or "未知"} / {desktop or "未知"}）。')
+    elif backend_name() == 'hyprland':
         try:
             HyprlandDisplay().current()
         except (ValueError, RuntimeError) as error:

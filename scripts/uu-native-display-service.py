@@ -12,11 +12,10 @@ import socket
 import stat
 import struct
 import time
-from native_display_config import MutterDisplay
+from native_display_backend import origin_display, recover_layout, selected_display, virtual_displays
 from native_display_guardian import DisplayRouter
 from native_runtime_state import read_private, notify
-from native_virtual_display import VirtualDisplays, VirtualSelectedDisplay, recover_layout
-from native_desktop import backend_name, HyprlandDisplay, HyprlandVirtualDisplays
+from native_display_backend import origin_display, recover_layout, selected_display, virtual_displays
 
 
 def run(config_path):
@@ -57,19 +56,14 @@ def run(config_path):
             if (current.st_dev, current.st_ino) != (old.st_dev, old.st_ino):
                 raise RuntimeError('Display endpoint changed during recovery')
             endpoint.unlink()
+        recover_layout(config)
+        backend = origin_display()
         manifest = read_private(Path(config['bundle']) / 'manifest.json')
-        if backend_name() == 'hyprland':
-            backend = HyprlandDisplay()
-            virtual = HyprlandVirtualDisplays(backend)
-            selected_factory = HyprlandDisplay
-        else:
-            recover_layout(config)
-            backend = MutterDisplay()
-            virtual = VirtualDisplays(backend, Path(config['bundle']) / 'capture/uu-pipewire-native-probe',
-                                      enabled=manifest.get('contract', {}).get('virtual_display_emulation') is True)
-            selected_factory = lambda connector: VirtualSelectedDisplay(connector, virtual)
+        virtual = virtual_displays(backend, Path(config['bundle']) / 'capture/uu-pipewire-native-probe',
+                                   enabled=manifest.get('contract', {}).get('virtual_display_emulation') is True)
         virtual.recovery_path = parent / 'virtual-layout-recovery.json'
-        guardian = DisplayRouter(backend, parent, selected_factory=selected_factory)
+        guardian = DisplayRouter(backend, parent,
+            selected_factory=lambda connector: selected_display(connector, virtual))
         guardian.expire()
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
         listener.bind(str(endpoint)); endpoint.chmod(0o600); bound = endpoint.lstat()

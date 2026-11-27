@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover - exercised by headless deployments
 
 SERVICE = 'org.gnome.Mutter.DisplayConfig'
 PATH = '/org/gnome/Mutter/DisplayConfig'
-MAX_REFRESH_HZ = 144
+MAX_REFRESH_HZ = 300  # Mirrors UURB_DISPLAY_MAX_REFRESH_HZ.
 
 
 def _decode_modes(entries):

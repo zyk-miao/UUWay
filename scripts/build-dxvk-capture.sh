@@ -12,7 +12,9 @@ flock -n 9 || { printf 'Private DXVK build already running\n' >&2; exit 1; }
 cross_file="$repo_dir/config/dxvk-capture-win64.ini"
 if [[ "${UURB_USE_SYSTEM_TOOLCHAIN:-0}" == 1 ]]; then
     cross_file="$repo_dir/config/dxvk-system-win64.ini"
-else
+fi
+# A package build stages the sources itself, so there is nothing to download.
+if [[ "${UURB_ARCH_BUILD:-0}" != 1 ]]; then
     /usr/bin/python3 "$repo_dir/scripts/prepare-dxvk-capture.py"
 fi
 if [[ ! -d "$source_dir/.git" ]]; then
@@ -27,15 +29,22 @@ if ! git -C "$source_dir" apply --reverse --check "$patch_file" 2>/dev/null; the
     git -C "$source_dir" apply --check "$patch_file"
     git -C "$source_dir" apply "$patch_file"
 fi
-git -C "$source_dir" diff -- src/dxgi/dxgi_output.cpp | cmp - "$patch_file"
+git -C "$source_dir" -c core.abbrev=7 diff -- src/dxgi/dxgi_output.cpp | cmp - "$patch_file"
 git -C "$source_dir" diff --exit-code -- . ':(exclude)src/dxgi/dxgi_output.cpp'
 git -C "$source_dir" diff --cached --exit-code
 if ! cmp -s "$repo_dir/src/dxvk_capture_hook.h" "$source_dir/src/dxgi/dxgi_uurb_capture.h"; then
     cp -- "$repo_dir/src/dxvk_capture_hook.h" "$source_dir/src/dxgi/dxgi_uurb_capture.h"
 fi
-export PATH="$repo_dir/scripts:$repo_dir/build/dxvk-capture/toolchain/usr/bin:$PATH"
+if [[ "${UURB_ARCH_BUILD:-0}" == 1 ]]; then
+    cross_file="$repo_dir/config/dxvk-capture-win64-arch.ini"
+elif [[ "${UURB_USE_SYSTEM_TOOLCHAIN:-0}" != 1 ]]; then
+    export PATH="$repo_dir/scripts:$repo_dir/build/dxvk-capture/toolchain/usr/bin:$PATH"
+    cross_file="$repo_dir/config/dxvk-capture-win64.ini"
+fi
 if [[ ! -f "$build_dir/build.ninja" ]]; then
-    meson setup "$build_dir" "$source_dir" --cross-file "$cross_file" \
+    # makepkg's ELF linker flags cannot be used by the Windows cross compiler.
+    env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS \
+        meson setup "$build_dir" "$source_dir" --cross-file "$cross_file" \
         --buildtype=release -Denable_d3d8=false -Denable_d3d9=false -Denable_d3d10=false \
         -Denable_d3d11=true -Denable_dxgi=true -Ddxbc-spirv:enable_tests=false -Ddxbc-spirv:enable_tools=false
 fi

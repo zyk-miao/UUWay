@@ -260,10 +260,22 @@ class DisplayRouter:
             raise ValueError('Invalid display request')
         index = request.get('output', 0)
         selected = self.guardian(index)
-        if request.get('op') in ('apply', 'verify') and any(
+        op = request.get('op')
+        if op in ('apply', 'verify') and any(
                 item is not selected and item.transaction.pending is not None for item in self.guardians.values()):
             raise RuntimeError('Another output still requires confirmation')
-        return selected.request({key: value for key, value in request.items() if key != 'output'})
+        result = selected.request({key: value for key, value in request.items() if key != 'output'})
+        if op == 'inspect':
+            # The client asks the default output whether a transaction is
+            # pending, but an apply on another output writes that output's
+            # journal. Reporting only this guardian's flag told UU that a
+            # protected window had already closed, so it skipped the
+            # confirmation and the change rolled back under it.
+            pending = [index for index, item in self.guardians.items()
+                       if item.transaction.pending is not None]
+            result['pending'] = bool(pending)
+            result['pending_outputs'] = sorted(pending)
+        return result
 
     def expire(self):
         expired = self.release_inactive_transactions(self.backend.monitors())

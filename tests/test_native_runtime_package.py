@@ -56,7 +56,10 @@ class PackageIsolationTests(unittest.TestCase):
                 release = package.package(root / 'releases', with_input=True)
                 self.assertTrue(release['native_virtual_display_included'])
                 bundle = Path(release['bundle'])
-                self.assertEqual(json.loads((bundle / 'manifest.json').read_text())['contract']['schema_version'], 40)
+                # A virtual-capable runtime now publishes the raised refresh
+                # ceiling too, so the schema advanced 40 -> 42. Schema 40 stays
+                # verifiable so bundles built before it can still be reused.
+                self.assertEqual(json.loads((bundle / 'manifest.json').read_text())['contract']['schema_version'], 42)
                 repacked = package.package(root / 'releases', with_input=True, reuse_runtime_from=bundle)
                 self.assertTrue(repacked['native_virtual_display_included'])
                 loader.write_bytes(self.pe_exports(package.DISPLAY_QUERY_V2_EXPORT))
@@ -172,6 +175,7 @@ class PackageIsolationTests(unittest.TestCase):
             for backend, capable in [('fcitx', True), ('fcitx', False), ('portal', True)]:
                 service.trial.state_tools.write_private(root / 'text-backend.json', dict(version=1, backend=backend))
                 with self.subTest(backend=backend, capable=capable), \
+                        patch.object(service, 'plasma_wayland', return_value=False), \
                         patch.object(service.trial.bundle_tools, 'verify', return_value={
                             'native_ime_deferred_start_included': capable,
                             'native_display_included': True}), \
@@ -189,7 +193,7 @@ class PackageIsolationTests(unittest.TestCase):
             # merely passing the legacy preserve-display policy.
             with patch.object(service.trial.bundle_tools, 'verify', return_value={
                 'native_ime_deferred_start_included': True,
-                'native_display_included': True}), \
+                'native_display_included': True}), patch.object(service, 'plasma_wayland', return_value=False), \
                     patch.object(service.trial, 'run') as launch:
                 service.run(root / 'native-runtime.json', preserve_display_session=True)
                 args, _ = launch.call_args
@@ -552,6 +556,37 @@ class PackageIsolationTests(unittest.TestCase):
                 installer.install(bundle, prefix, state/'portal.json', state, state/'text.sock',
                                   preserve_display_session=False)
                 self.assertFalse(installer.existing_display_policy(main.read_text()))
+
+    def test_kde_service_wires_the_display_guardian_without_mutter_preservation(self):
+        spec=importlib.util.spec_from_file_location('kde_installer', ROOT/'scripts/install-uu-native-service.py')
+        installer=importlib.util.module_from_spec(spec);spec.loader.exec_module(installer)
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);self.fixture(root)
+            with patch.object(package, 'ROOT', root):
+                bundle=Path(package.package(root/'releases', with_input=True)['bundle'])
+            prefix=root/'prefix';prefix.mkdir(mode=0o700)
+            state=root/'state';state.mkdir(mode=0o700)
+            with patch.object(installer.Path, 'home', return_value=root), contextlib.redirect_stdout(io.StringIO()):
+                installer.install(bundle, prefix, state/'portal.json', state, state/'text.sock',
+                                  'metadata', preserve_display_session=False)
+                # Explicit preservation still needs a geometry-aware bundle;
+                # asking for it without one must not silently install a policy
+                # the runtime cannot honour.
+                verified = installer.trial.bundle_tools.verify(bundle)
+                without_geometry = dict(verified, native_display_geometry_included=False)
+                with self.assertRaisesRegex(ValueError, 'incompatible bundle'), \
+                        patch.object(installer.trial.bundle_tools, 'verify',
+                                     return_value=without_geometry):
+                    installer.install(bundle, prefix, state/'portal.json', state, state/'text.sock',
+                                      'metadata', preserve_display_session=True)
+            units=root/'.config/systemd/user'
+            bridge=(units/'uu-native-bridge.service').read_text()
+            self.assertIn('Wants=uu-native-display.service', bridge)
+            self.assertIn('After=uu-native-display.service', bridge)
+            self.assertIn('--allow-display-reconfigure', bridge)
+            self.assertNotIn('@DISPLAY_', bridge)
+            self.assertNotIn('--preserve-display-session', bridge)
+            self.assertTrue((units/'uu-native-display.service').exists())
 
     def test_managed_display_policy_does_not_guess_from_comments_or_unknown_options(self):
         spec = importlib.util.spec_from_file_location('policy_installer', ROOT/'scripts/install-uu-native-service.py')

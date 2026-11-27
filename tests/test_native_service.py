@@ -17,8 +17,31 @@ spec.loader.exec_module(service)
 
 
 class ServiceLifecycleTests(unittest.TestCase):
+    def test_plasma_hands_the_display_socket_to_a_display_capable_bundle(self):
+        # Plasma has a rollback backend of its own now (the KScreen one), so a
+        # bundle carrying the native display bridge must reach the endpoint.
+        def worker(*args, **kwargs):
+            self.assertEqual(args[9], self.expected)
+            signal.raise_signal(signal.SIGTERM)
+
+        with self.fixture(worker, {'native_display_included': True}) as (path, launch, event, notify), \
+                patch.object(service, 'plasma_wayland', return_value=True):
+            self.expected = path.parent / 'state/display.sock'
+            service.run(path)
+            launch.assert_called_once()
+
+    def test_plasma_never_advertises_a_display_socket_without_the_bundle(self):
+        def worker(*args, **kwargs):
+            self.assertIsNone(args[9])
+            signal.raise_signal(signal.SIGTERM)
+
+        with self.fixture(worker, {}) as (path, launch, event, notify), \
+                patch.object(service, 'plasma_wayland', return_value=True):
+            service.run(path)
+            launch.assert_called_once()
+
     @contextlib.contextmanager
-    def fixture(self, worker):
+    def fixture(self, worker, verified=None):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             config = dict(schema=1, prefix=str(root / 'prefix'), bundle=str(root / 'bundle'),
@@ -27,7 +50,8 @@ class ServiceLifecycleTests(unittest.TestCase):
             path = root / 'native-runtime.json'
             service.trial.state_tools.write_private(path, config)
             handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
-            with patch.object(service.trial.bundle_tools, 'verify', return_value={}), \
+            with patch.object(service.trial.bundle_tools, 'verify',
+                              return_value={} if verified is None else verified), \
                     patch.object(service.trial, 'run', side_effect=worker) as launch, \
                     patch.object(service.trial, 'event') as event, \
                     patch.object(service.trial.state_tools, 'notify') as notify:
@@ -422,6 +446,7 @@ class DesktopImageMappingTests(unittest.TestCase):
             self.assertEqual(calls[0][0][1:4], ['reg', 'add', r'HKCU\Control Panel\Desktop'])
             self.assertTrue(any('uuway-penguin.bmp' in value for value in calls[0][0]))
             self.assertEqual(calls[0][1]['env']['WINEPREFIX'], str(prefix))
+            self.assertEqual(calls[0][1]['env']['WINEDLLOVERRIDES'], 'mscoree,mshtml=')
             self.assertEqual(calls[-2][0][1:], ['-k'])
             self.assertEqual(calls[-1][0][1:], ['-w'])
 
