@@ -43,6 +43,7 @@ RUNTIME_SCRIPTS = (
     'uu-native-text-service.py',
     'uu-native-text.py',
     'uu-native-trial.py',
+    'uu_program.py',
     'uu-native-login.py',
     'uuway_cli.py',
     'uuway_platform.py',
