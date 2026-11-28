@@ -687,8 +687,11 @@ class StepSelectionTests(CliCase):
                              'Arch provisions its pinned Wine without apt')
             self.assertTrue([c for c in self.commands if 'uuway_wine_archive.py' in ' '.join(c)])
         self.commands.clear()
+        # wine_done also needs the pinned Wine to be present, which is machine
+        # state; state it so the assertion does not depend on the runner.
         with patch.object(cli, 'plasma_wayland', return_value=True), \
-                patch.object(cli, 'wine_version', return_value='wine-11.0'):
+                patch.object(cli, 'wine_version', return_value='wine-11.0'), \
+                patch.object(cli.platform, 'private_wine', return_value=True):
             self.assertTrue(cli.wine_done(ctx))
             self.quiet(cli.wine_run, ctx)
             self.assertEqual(self.commands, [])
