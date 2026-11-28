@@ -8,7 +8,8 @@ export UURB_WINE_BIN="${UURB_WINE_BIN:-/opt/uuway/wine-11.0/bin}"
 export UURB_WINE_HEADERS="${UURB_WINE_HEADERS:-/usr/include/wine}"
 export UURB_CUDA_INCLUDE="${UURB_CUDA_INCLUDE:-/opt/cuda/include}"
 export UURB_PIPEWIRE_HEADERS=/usr/include
-export UURB_GLSLANG="$(command -v glslangValidator)"
+UURB_GLSLANG="$(command -v glslangValidator)"
+export UURB_GLSLANG
 export LIBRARY_PATH="/opt/cuda/lib64/stubs${LIBRARY_PATH:+:$LIBRARY_PATH}"
 
 [[ "$("$UURB_WINE_BIN/wine" --version)" == wine-11.0 ]] || {
