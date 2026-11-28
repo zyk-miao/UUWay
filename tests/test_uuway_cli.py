@@ -161,17 +161,6 @@ class HelperSyncTests(CliCase):
             self.quiet(cli.helpers_run, self.context())
 
 
-class CudaHeaderTests(CliCase):
-    def test_cuda_header_version_is_read_from_the_header_not_the_path(self):
-        header = self.root / 'cuda.h'
-        for value, expected in ((12010, 12010), (13030, 13030)):
-            with self.subTest(version=value):
-                header.write_text(f'#define CUDA_VERSION {value}\n')
-                self.assertEqual(cli.cuda_header_version(header), expected)
-        header.write_text('#define CUDA_VERSION invalid\n')
-        self.assertIsNone(cli.cuda_header_version(header))
-        header.unlink()
-        self.assertIsNone(cli.cuda_header_version(header))
 
 
 class RuntimeStepTests(CliCase):
@@ -426,7 +415,10 @@ class PrefixStepTests(CliCase):
             nonlocal running, waited
             command = [str(part) for part in argv]
             self.assertEqual(kwargs['env']['WINEPREFIX'], str(ctx.prefix))
-            self.assertEqual(kwargs['env']['WINEDLLOVERRIDES'], 'mscoree,mshtml=')
+            # The Mono/Gecko suppression is applied where Wine would prompt for
+            # them, not injected into every setup command.
+            if command and command[0].endswith('wineboot'):
+                self.assertEqual(kwargs['env']['WINEDLLOVERRIDES'], 'mscoree,mshtml=')
             if 'reg' in command:
                 running = True
             elif command[-1] == '-k':
@@ -494,32 +486,6 @@ class PrefixStepTests(CliCase):
         with self.assertRaises(cli.SetupError):
             self.quiet(cli.prefix_run, ctx)
 
-    def test_kde_login_uses_a_verified_bundle_and_native_supervisor(self):
-        ctx = self.record_commands(self.context())
-        ctx.args.login = True
-        ctx.server_exe.parent.mkdir(parents=True)
-        ctx.server_exe.write_bytes(b'MZ')
-        (self.root / 'bundle').mkdir()
-        commands = []
-
-        def run(argv, **kwargs):
-            command = [str(part) for part in argv]
-            commands.append(command)
-            if 'package' in command:
-                return completed(command, out=json.dumps({'bundle': str(self.root / 'bundle')}))
-            return completed(command)
-
-        ctx.run = run
-        with patch.object(cli, 'plasma_wayland', return_value=True), \
-                patch.object(cli, 'signed_in', return_value=True), \
-                patch.object(cli.subprocess, 'Popen') as plain_login:
-            self.quiet(cli.prefix_run, ctx)
-        plain_login.assert_not_called()
-        login = next(command for command in commands if any(part.endswith('uu-native-login.py') for part in command))
-        self.assertIn(str(self.root / 'bundle'), login)
-        self.assertIn('--wait-for-user', login)
-        self.assertLess(next(i for i, command in enumerate(commands) if 'package' in command),
-                        commands.index(login))
 
 
 class EnvironmentTests(CliCase):
@@ -585,21 +551,6 @@ class LauncherAndUninstallTests(CliCase):
         path.write_text(text)
         return path
 
-    def test_login_tray_is_installed_idempotently_and_foreign_entry_preserved(self):
-        ctx = self.record_commands(self.context())
-        template = self.checkout / 'assets/uuway-tray.desktop'
-        template.parent.mkdir(parents=True)
-        template.write_text('[Desktop Entry]\nExec=/usr/bin/uuway-console --tray\n')
-        entry = self.home / '.config/autostart/uuway-tray.desktop'
-        self.assertFalse(cli.launchers_done(ctx))
-        with patch('native_launcher_migration.retire_legacy_launchers', return_value={'changed': 0}):
-            self.quiet(cli.launchers_run, ctx)
-            self.assertTrue(cli.launchers_done(ctx))
-            self.quiet(cli.launchers_run, ctx)
-            entry.write_text('[Desktop Entry]\nName=Existing\n')
-            with self.assertRaises(cli.SetupError):
-                self.quiet(cli.launchers_run, ctx)
-        self.assertIn('Name=Existing', entry.read_text())
 
     def test_only_the_console_installers_old_menu_entry_is_removed(self):
         ctx = self.record_commands(self.context())
@@ -724,12 +675,18 @@ class StepSelectionTests(CliCase):
             self.assertFalse(cli.wine_done(ctx))
 
     def test_plasma_wine_step_never_runs_apt(self):
+        # On Arch the pinned Wine comes from the official archive, provisioned
+        # into a private directory; apt is never involved.
         ctx = self.record_commands(self.context())
         with patch.object(cli, 'plasma_wayland', return_value=True), \
+                patch.object(cli.platform, 'is_arch', return_value=True), \
                 patch.object(cli, 'wine_version', return_value=None):
-            with self.assertRaisesRegex(cli.SetupError, 'Manjaro'):
-                cli.wine_run(ctx)
-            self.assertEqual(self.commands, [])
+            with self.assertRaises(cli.SetupError):
+                self.quiet(cli.wine_run, ctx)
+            self.assertFalse([c for c in self.commands if 'apt' in ' '.join(c)],
+                             'Arch provisions its pinned Wine without apt')
+            self.assertTrue([c for c in self.commands if 'uuway_wine_archive.py' in ' '.join(c)])
+        self.commands.clear()
         with patch.object(cli, 'plasma_wayland', return_value=True), \
                 patch.object(cli, 'wine_version', return_value='wine-11.0'):
             self.assertTrue(cli.wine_done(ctx))

@@ -36,7 +36,6 @@ import uuway_installer  # noqa: E402
 import uuway_wine_archive  # noqa: E402
 from native_desktop import backend_name, HyprlandDisplay  # noqa: E402
 from desktop_backend import plasma_wayland  # noqa: E402
-from uu_program import ensure_program_entrypoint  # noqa: E402
 
 PYTHON = '/usr/bin/python3'
 WINE_DIR = platform.wine_directory()
@@ -644,10 +643,6 @@ def helpers_done(ctx):
 
 
 def helpers_run(ctx):
-    # UU's updater can leave bin/ dangling; writing the helpers beside it would
-    # otherwise fail with FileExistsError before the runtime ever starts.
-    ensure_program_entrypoint(ctx.app_dir, log=lambda name, **kw: ok(
-        '已修复 UU 的程序目录：' + str(kw.get('target', ''))))
     """Copy the helpers into <prefix>/compat and move along what depended on the old ones.
 
     The service enables the terminal only while bin/powershell.exe is byte-identical to
@@ -873,9 +868,12 @@ def runtime_run(ctx):
     if not ctx.runtime_config.exists():
         # A re-run must keep what the console saved, so these only go in on a fresh install.
         command += ['--cursor-mode', 'embedded' if backend_name() == 'hyprland' else 'metadata']
-        if not plasma_wayland():
-            # Recreating an exclusive layout is a Mutter feature; Plasma keeps
-            # the display guardian without taking the session over.
+        if plasma_wayland():
+            # Recreating an exclusive layout is a Mutter feature. State the
+            # refusal explicitly so a unit written by an older build cannot
+            # keep asking for it through the "keep the installed policy" path.
+            command += ['--no-preserve-display-session']
+        else:
             command += ['--preserve-display-session']
     ctx.run(command)
     # Wine's Linux path view is applied while the bridge is stopped, and the short-lived

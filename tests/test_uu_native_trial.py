@@ -494,15 +494,15 @@ class ProgramDirectoryTests(unittest.TestCase):
             app = Path(temporary)
             self.payload(app, '4.48.0.5446')
             (app / 'bin').mkdir()
-            with self.assertRaisesRegex(RuntimeError, 'has no server payload'):
+            with self.assertRaisesRegex(ValueError, 'has no server payload'):
                 trial.uu_program_directory(app)
             # Restoring must not silently delete a real directory UU owns.
-            with self.assertRaisesRegex(RuntimeError, 'has no server payload'):
+            with self.assertRaisesRegex(ValueError, 'has no server payload'):
                 trial.ensure_program_entrypoint(app)
 
     def test_no_payload_at_all_is_reported_clearly(self):
         with tempfile.TemporaryDirectory() as temporary:
             app = Path(temporary)
             (app / 'config').mkdir()
-            with self.assertRaisesRegex(RuntimeError, 'neither bin/ nor a <version>/ payload'):
+            with self.assertRaisesRegex(ValueError, 'neither bin/ nor a <version>/ payload'):
                 trial.uu_program_directory(app)

@@ -205,12 +205,12 @@ PINNED_MAIN_SCRIPTS = {('scripts/' + name): ('scripts/' + name) for name in (
     # from a system installation would silently pair a new bundle with old
     # scripts -- and the guard at trial.py rejects exactly that, so the runtime
     # would refuse to start rather than misbehave.
-    'uu_program.py', 'native_display_config.py', 'native_display_topology.py', 'native_virtual_display.py',
+    'native_display_config.py', 'native_display_topology.py', 'native_virtual_display.py',
     'native_display_backend.py', 'native_display_guardian.py', 'kde_screen_display.py')}
 # Modules added alongside the display guardian and the KDE backend.  Bundles
 # built before them stay verifiable: verification drops exactly these entries
 # when a manifest predates them, instead of rejecting the whole release.
-DISPLAY_BACKEND_SOURCES = ('scripts/uu_program.py', 'scripts/desktop_backend.py',
+DISPLAY_BACKEND_SOURCES = ('scripts/desktop_backend.py',
                            'scripts/native_display_backend.py', 'scripts/native_display_config.py',
                            'scripts/native_display_guardian.py', 'scripts/native_display_topology.py',
                            'scripts/native_virtual_display.py', 'scripts/kde_screen_display.py',

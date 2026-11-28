@@ -262,9 +262,12 @@ class BackendSelectionTests(unittest.TestCase):
         virtual = module.NoVirtualDisplays()
         # Every virtual *operation* must fail loudly: a silent no-op would
         # leave UU enumerating a screen that does not exist.
-        for name in ('create', 'remove', 'release_all', 'ioctl', 'set_output', 'session_state'):
+        for name in ('create', 'remove', 'ioctl', 'set_output', 'session_state'):
             with self.subTest(name=name), self.assertRaises(NotImplementedError):
                 getattr(virtual, name)()
+        # Cleanup calls this on every shutdown and the daemon expands the reply,
+        # so it reports the empty set instead of raising.
+        self.assertEqual(virtual.release_all(), dict(released=[], count=0))
         # The poll loop owns the idle hooks, so they must not raise: the
         # daemon calls them every 250 ms and a raise there kills the service.
         virtual.pump()
