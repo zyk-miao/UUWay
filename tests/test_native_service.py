@@ -17,27 +17,50 @@ spec.loader.exec_module(service)
 
 
 class ServiceLifecycleTests(unittest.TestCase):
-    def test_plasma_refuses_unsafe_display_flags_before_touching_state(self):
-        with patch.object(service, 'plasma_wayland', return_value=True), \
-                patch.object(service.trial, 'private_directory') as private:
-            for preserve, allow in ((True, False), (False, True), (True, True)):
-                with self.assertRaisesRegex(ValueError, 'KDE display'):
-                    service.run(Path('/nonexistent/runtime.json'), preserve, allow)
-            private.assert_not_called()
+    def test_plasma_hands_the_display_socket_to_a_display_capable_bundle(self):
+        # Plasma has a rollback backend of its own now (the KScreen one), so a
+        # bundle carrying the native display bridge must reach the endpoint.
+        def worker(*args, **kwargs):
+            self.assertEqual(args[9], self.expected)
+            signal.raise_signal(signal.SIGTERM)
 
-    def test_plasma_never_passes_a_stale_display_socket_to_wine(self):
+        with self.fixture(worker, {'native_display_included': True}) as (path, launch, event, notify), \
+                patch.object(service, 'plasma_wayland', return_value=True):
+            self.expected = path.parent / 'state/display.sock'
+            service.run(path)
+            launch.assert_called_once()
+
+    def test_plasma_never_advertises_a_display_socket_without_the_bundle(self):
         def worker(*args, **kwargs):
             self.assertIsNone(args[9])
             signal.raise_signal(signal.SIGTERM)
 
-        with self.fixture(worker) as (path, launch, event, notify), \
-                patch.object(service, 'plasma_wayland', return_value=True), \
-                patch.object(service.trial.bundle_tools, 'verify', return_value={'native_display_included': True}):
+        with self.fixture(worker, {}) as (path, launch, event, notify), \
+                patch.object(service, 'plasma_wayland', return_value=True):
             service.run(path)
             launch.assert_called_once()
 
+    def test_plasma_accepts_the_installed_remote_reconfigure_option(self):
+        # The installer passes --allow-display-reconfigure on every desktop.
+        # Plasma answers those requests through KScreen, so the supervisor must
+        # not reject its own installed command line at startup.
+        def worker(*args, **kwargs):
+            signal.raise_signal(signal.SIGTERM)
+
+        with self.fixture(worker, {'native_display_included': True}) as (path, launch, event, notify), \
+                patch.object(service, 'plasma_wayland', return_value=True):
+            service.run(path, False, True)
+            launch.assert_called_once()
+
+    def test_plasma_rejects_an_exclusive_display_session(self):
+        with self.fixture(lambda *args, **kwargs: None) as (path, launch, event, notify), \
+                patch.object(service, 'plasma_wayland', return_value=True):
+            with self.assertRaises(ValueError):
+                service.run(path, True, True)
+            launch.assert_not_called()
+
     @contextlib.contextmanager
-    def fixture(self, worker):
+    def fixture(self, worker, verified=None):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             config = dict(schema=1, prefix=str(root / 'prefix'), bundle=str(root / 'bundle'),
@@ -46,7 +69,8 @@ class ServiceLifecycleTests(unittest.TestCase):
             path = root / 'native-runtime.json'
             service.trial.state_tools.write_private(path, config)
             handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
-            with patch.object(service.trial.bundle_tools, 'verify', return_value={}), \
+            with patch.object(service.trial.bundle_tools, 'verify',
+                              return_value={} if verified is None else verified), \
                     patch.object(service.trial, 'run', side_effect=worker) as launch, \
                     patch.object(service.trial, 'event') as event, \
                     patch.object(service.trial.state_tools, 'notify') as notify:
@@ -107,6 +131,41 @@ class ServiceLifecycleTests(unittest.TestCase):
             self.assertEqual(launch.call_count, 1)
             event.assert_not_called()
 
+    def test_completed_vendor_update_restarts_terminal_and_trial(self):
+        calls = [0]
+
+        def worker(*args, **kwargs):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise RuntimeError(service.trial.VENDOR_UPDATE_RESTART)
+
+        with self.fixture(worker) as (path, launch, event, notify), \
+                patch.object(service.TerminalBridge, 'start', return_value=False) as start, \
+                patch.object(service.TerminalBridge, 'stop') as stop:
+            service.run(path)
+            self.assertEqual(launch.call_count, 2)
+            self.assertEqual(start.call_count, 2)
+            self.assertEqual(stop.call_count, 2)
+            event.assert_called_once_with('native_service_vendor_update_restart')
+
+    def test_cold_vendor_rollback_restarts_terminal_before_launching_restored_uu(self):
+        with self.fixture([RuntimeError(service.trial.VENDOR_UPDATE_ROLLBACK), None]) as (path, launch, event, notify), \
+                patch.object(service.TerminalBridge, 'start', return_value=False) as start:
+            service.run(path)
+            self.assertEqual(start.call_count, 2)
+            self.assertEqual(launch.call_count, 2)
+            event.assert_called_once_with('native_service_vendor_update_rollback_restart')
+
+    def test_stop_during_vendor_update_does_not_restart(self):
+        def worker(*args, **kwargs):
+            signal.raise_signal(signal.SIGTERM)
+            raise RuntimeError(service.trial.VENDOR_UPDATE_RESTART)
+
+        with self.fixture(worker) as (path, launch, event, notify):
+            service.run(path)
+            self.assertEqual(launch.call_count, 1)
+            event.assert_not_called()
+
     def test_cancelled_trial_does_not_touch_prefix(self):
         with patch.object(service.trial, 'private_directory') as private:
             service.trial.run(None, None, None, None, None, stop_requested=lambda: True)
@@ -164,6 +223,26 @@ class ServiceLifecycleTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TerminalProxyUpdateTests(unittest.TestCase):
+    def test_missing_proxy_is_restored_and_existing_vendor_or_user_files_are_kept(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bridge = service.TerminalBridge(root / 'prefix', root / 'state')
+            bridge.proxy.parent.mkdir(parents=True)
+            bridge.compat_proxy.parent.mkdir(parents=True)
+            bridge.compat_proxy.write_bytes(b'MZ trusted proxy')
+            bridge._restore_missing_proxy()
+            self.assertEqual(bridge.proxy.read_bytes(), b'MZ trusted proxy')
+            bridge.proxy.write_bytes(b'MZ vendor PowerShell')
+            bridge._restore_missing_proxy()
+            self.assertEqual(bridge.proxy.read_bytes(), b'MZ vendor PowerShell')
+            bridge.proxy.unlink()
+            bridge.proxy.symlink_to(root / 'absent')
+            bridge._restore_missing_proxy()
+            self.assertTrue(bridge.proxy.is_symlink())
+            self.assertFalse((root / 'absent').exists())
 
 
 class TerminalMuxProxyTests(unittest.TestCase):

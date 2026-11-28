@@ -1,0 +1,103 @@
+name: Experimental Linux packages
+
+on:
+  push:
+    branches: [codex/linux-packages-hyprland, main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Package version (no release is published)
+        default: 1.5.3~ci
+        required: true
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        default: 1.5.3~ci
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-packages-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-pytest python3-gi python3-dbus \
+            gir1.2-gtk-3.0 gir1.2-atspi-2.0 xvfb xauth xclip x11-utils build-essential libjson-c-dev \
+            libx11-dev libxfixes-dev shellcheck dbus-daemon fonts-noto-cjk librsvg2-common
+      - name: Unit and UI tests
+        run: env -u WAYLAND_DISPLAY GDK_BACKEND=x11 UUWAY_UI_TESTS=1 xvfb-run -a dbus-run-session -- /usr/bin/python3 -m pytest tests -q -p no:cacheprovider
+      - name: Shell scripts
+        run: shellcheck -S warning install.sh packaging/*.sh packaging/deb/postinst packaging/deb/prerm packaging/deb/postrm scripts/build-*.sh scripts/install-wine11.sh scripts/prepare-wine-headers.sh
+  native:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [debian-13, fedora, arch]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and install-check UUWay with official Wine 11.0 binaries
+        env:
+          VERSION: ${{ inputs.version || '1.5.3~ci' }}
+          TARGET: ${{ matrix.target }}
+          UUWAY_BUILD_JOBS: 4
+          UUWAY_BUILD_CPUS: 4
+        run: packaging/build-linux.sh --target "$TARGET" --version "$VERSION" --output-dir out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uuway-${{ matrix.target }}
+          path: out/
+  ubuntu-compat:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build Ubuntu 26.04 FFmpeg compatibility artifacts
+        env:
+          VERSION: ${{ inputs.version || '1.5.3~ci' }}
+          UUWAY_BUILD_JOBS: 4
+        run: |
+          packaging/build-deb.sh --target ubuntu-26.04 --version "$VERSION" --output-dir out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-compat-input
+          path: out/
+  ubuntu:
+    needs: ubuntu-compat
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: ubuntu-compat-input
+          path: build/ubuntu26-input
+      - name: Build and install-check the universal Ubuntu package
+        env:
+          VERSION: ${{ inputs.version || '1.5.3~ci' }}
+          UUWAY_BUILD_JOBS: 4
+        run: |
+          packaging/build-deb.sh --target ubuntu-24.04 --version "$VERSION" \
+            --compat-package "build/ubuntu26-input/uuway_${VERSION}_amd64.deb" --output-dir out
+          packaging/test-deb.sh --target ubuntu-24.04 "out/uuway_${VERSION}_amd64.deb"
+          packaging/test-deb.sh --target ubuntu-26.04 "out/uuway_${VERSION}_amd64.deb"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uuway-ubuntu
+          path: out/

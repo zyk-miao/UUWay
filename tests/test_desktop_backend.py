@@ -20,6 +20,44 @@ def fixture():
                               scale=1.25, rotation=1, replicationSource=0)])
 
 
+class WorkspaceSizeTests(unittest.TestCase):
+    """The pointer scope needs the workspace span, not just the output size.
+
+    The compositor maps an absolute device's whole range over the whole
+    workspace, so a device that must not reach the second monitor has to be
+    ranged over this output's share of the workspace rectangle.
+    """
+
+    def test_workspace_union_and_selected_output(self):
+        outputs = [dict(name='eDP-1', enabled=True, rotation=1,
+                        size=dict(width=2560, height=1600), pos=dict(x=0, y=0)),
+                   dict(name='HDMI-A-1', enabled=True, rotation=1,
+                        size=dict(width=1920, height=1080), pos=dict(x=1707, y=0))]
+        measured = backend.plasma_workspace_size_from(outputs, 'eDP-1')
+        # The union, not the sum of widths: eDP-1 occupies 0..2560 and the
+        # 1920-wide HDMI starts at 1707, so the desktop spans 0..3627.
+        self.assertEqual(measured['workspace'], dict(left=0, top=0, width=3627, height=1600))
+        self.assertEqual(measured['output'], dict(x=0, y=0, width=2560, height=1600))
+        self.assertEqual(backend.plasma_workspace_size_from(outputs, 'HDMI-A-1')['output'],
+                         dict(x=1707, y=0, width=1920, height=1080))
+
+    def test_disabled_outputs_do_not_widen_the_workspace(self):
+        outputs = [dict(name='eDP-1', enabled=True, rotation=1,
+                        size=dict(width=2560, height=1600), pos=dict(x=0, y=0)),
+                   dict(name='HDMI-A-1', enabled=False, rotation=1,
+                        size=dict(width=1920, height=1080), pos=dict(x=2560, y=0))]
+        measured = backend.plasma_workspace_size_from(outputs, 'eDP-1')
+        self.assertEqual(measured['workspace']['width'], 2560)
+
+    def test_unknown_or_unreadable_layout_reports_nothing(self):
+        outputs = [dict(name='eDP-1', enabled=True, rotation=1,
+                        size=dict(width=2560, height=1600), pos=dict(x=0, y=0))]
+        self.assertIsNone(backend.plasma_workspace_size_from(outputs, 'DP-9'))
+        self.assertIsNone(backend.plasma_workspace_size_from([], 'eDP-1'))
+        self.assertIsNone(backend.plasma_workspace_size_from(
+            [dict(name='eDP-1', enabled=True, size=dict(width=2560, height=1600))], 'eDP-1'))
+
+
 class PlasmaTests(unittest.TestCase):
     def test_topology_query_does_not_register_accessibility_clients(self):
         previous = os.environ.get('QT_LINUX_ACCESSIBILITY_ALWAYS_ON')
@@ -41,11 +79,14 @@ class PlasmaTests(unittest.TestCase):
             system, local = Path(directory) / 'system', Path(directory) / 'local'
             system.mkdir()
             local.mkdir()
-            self.assertEqual(backend.wine_bin_directory(system, local), system)
-            (local / 'wine').touch()
-            self.assertEqual(backend.wine_bin_directory(system, local), local)
-            (system / 'wine').touch()
-            self.assertEqual(backend.wine_bin_directory(system, local), system)
+            # The packaged path is host state: on a machine that has uuway-git
+            # installed it exists, which would otherwise short-circuit the call.
+            with patch.object(backend, '_packaged_wine_directory', return_value=Path(directory) / 'packaged'):
+                self.assertEqual(backend.wine_bin_directory(system, local), system)
+                (local / 'wine').touch()
+                self.assertEqual(backend.wine_bin_directory(system, local), local)
+                (system / 'wine').touch()
+                self.assertEqual(backend.wine_bin_directory(system, local), system)
 
     def test_session_detection(self):
         self.assertTrue(backend.plasma_wayland(dict(XDG_SESSION_TYPE='wayland', XDG_CURRENT_DESKTOP='KDE')))
@@ -63,9 +104,42 @@ class PlasmaTests(unittest.TestCase):
         data['outputs'][0]['modes'].append(dict(id='2', size=dict(width=1920, height=1080)))
         self.assertNotEqual(first['generation'], backend.plasma_topology(data)['generation'])
 
+    def test_a_second_output_becomes_a_choice_not_a_failure(self):
+        data = fixture()
+        primary = dict(data['outputs'][0])
+        primary.update(name='HDMI-A-1', priority=0, pos={'x': 1707, 'y': 0})
+        data['outputs'].append(primary)
+        # A second monitor next to the origin one must not stop the bridge; the
+        # origin/primary output is selected and reported as a single output.
+        chosen = backend.plasma_topology(data)
+        self.assertEqual(chosen['connectors'], ['eDP-1'])
+        self.assertEqual(len(chosen['layout']), 1)
+        self.assertEqual(chosen['layout'][0]['outputs'], 1)
+        self.assertEqual(chosen['layout'][0]['x'], 0)
+        self.assertEqual(chosen['layout'][0]['y'], 0)
+
+        other = fixture()
+        moved = dict(other['outputs'][0])
+        moved.update(name='HDMI-A-1', pos={'x': 0, 'y': 0}, priority=1)
+        other['outputs'][0].update(priority=0)
+        other['outputs'].append(moved)
+        self.assertEqual(backend.plasma_topology(other)['connectors'], ['HDMI-A-1'])
+
+    def test_layouts_without_a_usable_origin_output_are_rejected(self):
+        def off_origin(data):
+            data['outputs'][0]['pos'].update(x=100)
+
+        def rotated_second(data):
+            data['outputs'][0].update(rotation=2)
+
+        for change in (off_origin, rotated_second):
+            data = fixture()
+            change(data)
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                backend.plasma_topology(data)
+
     def test_unsafe_layouts_are_rejected(self):
-        changes = [lambda d: d['outputs'].append(dict(d['outputs'][0])),
-                   lambda d: d['outputs'][0].update(rotation=2),
+        changes = [lambda d: d['outputs'][0].update(rotation=2),
                    lambda d: d['outputs'][0]['pos'].update(x=1),
                    lambda d: d['outputs'][0].update(size=dict(width=1919, height=1080)),
                    lambda d: d['outputs'][0].update(scale=float('nan')),

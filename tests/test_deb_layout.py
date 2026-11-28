@@ -89,11 +89,77 @@ class ManifestCoverageTests(unittest.TestCase):
         self.assertEqual(sorted(shipped - script_closure(entries)), [],
                          "the manifest ships a script nothing reaches")
 
+    def test_pinned_bundle_scripts_are_import_closed(self):
+        """A bundle must not import a module it does not carry.
+
+        The pinned entry points resolve their local imports next to themselves,
+        so a module that is imported but not bundled is a runtime ImportError.
+        This already happened once: the bridge imported the display catalogue
+        and its KScreen backend, neither of which travelled with the bundle.
+        """
+        scripts = ROOT / "scripts"
+        stems = {path.stem.replace("-", "_"): path.name for path in scripts.glob("*.py")}
+        bundled = {posixpath.basename(name) for name in packager.PINNED_MAIN_SCRIPTS
+                   if name.startswith("scripts/")}
+
+        def references(name):
+            found = set()
+            for node in ast.walk(ast.parse((scripts / name).read_text())):
+                if isinstance(node, ast.Import):
+                    found.update(stems[a.name] for a in node.names if a.name in stems)
+                elif isinstance(node, ast.ImportFrom) and node.module in stems:
+                    found.add(stems[node.module])
+            found.discard(name)
+            return found
+
+        seen, pending = set(), sorted(bundled)
+        while pending:
+            name = pending.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            pending.extend(references(name) - seen)
+        self.assertEqual(sorted(seen - bundled), [],
+                         "the bundle imports a module it does not ship")
+
+    def test_a_bundle_predating_the_display_backend_stays_verifiable(self):
+        """Old immutable bundles must stay reusable for update and rollback."""
+        for name in packager.DISPLAY_BACKEND_SOURCES:
+            self.assertIn(name, packager.PINNED_MAIN_SCRIPTS, name)
+
+    def test_the_declared_refresh_ceiling_matches_the_c_header(self):
+        """The packager's ceiling is compiled into the runtime it describes.
+
+        A bundle whose contract claims a different ceiling than its binary
+        enforces is worse than no declaration at all: the C consumer drops the
+        whole catalogue and the bridge falls back to a single output without
+        saying why. src/native_display_api.h stays the single source of truth.
+        """
+        header = (ROOT / "src/native_display_api.h").read_text()
+        declared = re.search(r"#define\s+UURB_DISPLAY_MAX_REFRESH_HZ\s+(\d+)u", header)
+        self.assertIsNotNone(declared, "UURB_DISPLAY_MAX_REFRESH_HZ is gone from the header")
+        self.assertEqual(int(declared.group(1)), packager.DISPLAY_MAX_REFRESH_HZ)
+        # And the shipped contract must carry the same number.
+        self.assertEqual(packager.HIGH_RATE_INPUT_CONTRACT["display_max_refresh_hz"],
+                         packager.DISPLAY_MAX_REFRESH_HZ)
+
     def test_service_templates_match_the_unit_names_the_installer_writes(self):
         source = (ROOT / "scripts/install-uu-native-service.py").read_text()
         self.assertIn("('text', 'display', 'bridge')", source)
         self.assertEqual(sorted(deb_manifest.SYSTEMD_TEMPLATES),
                          sorted(f"uu-native-{name}.service.in" for name in ("text", "display", "bridge")))
+
+    def test_graphical_session_services_receive_the_session_bus(self):
+        for name in ("text", "display", "bridge"):
+            text = (ROOT / f"systemd/uu-native-{name}.service.in").read_text()
+            self.assertIn("Environment=XDG_RUNTIME_DIR=%t\n", text)
+            self.assertIn("Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus\n", text)
+
+    def test_bridge_memory_limits_cover_the_native_webview_working_set(self):
+        text = (ROOT / "systemd/uu-native-bridge.service.in").read_text()
+        self.assertIn("MemoryHigh=5G\n", text)
+        self.assertIn("MemoryMax=6G\n", text)
+        self.assertIn("MemorySwapMax=2G\n", text)
 
     def test_helpers_are_exactly_what_build_helpers_produces(self):
         build = (ROOT / "scripts/build-helpers.sh").read_text()
@@ -152,6 +218,20 @@ class CommandAndIntegrationTests(unittest.TestCase):
 
 
 class MetadataTests(unittest.TestCase):
+    def test_all_runtime_packages_require_console_icons_and_svg_loading(self):
+        native = load("stage_linux", "packaging/stage-linux.py")
+        control = (ROOT / 'packaging/deb/control.in').read_text()
+        ubuntu = re.search(r'^Depends: (.*)$', control, re.M).group(1).replace('@SHLIBS@', '')
+        packages = dict(native.RUNTIME, ubuntu=ubuntu)
+        for target, svg in (('ubuntu', 'librsvg2-common'), ('deb', 'librsvg2-common'),
+                            ('rpm', 'librsvg2'), ('arch', 'librsvg')):
+            with self.subTest(target=target):
+                dependencies = packages[target].replace(',', ' ').split()
+                self.assertIn('adwaita-icon-theme', dependencies)
+                self.assertIn(svg, dependencies)
+        self.assertIn('gobject-introspection', packages['rpm'].replace(',', ' ').split())
+        self.assertIn('gobject-introspection-runtime', packages['arch'].split())
+
     def test_control_template_has_the_fields_stage_deb_fills(self):
         control = (ROOT / "packaging/deb/control.in").read_text()
         for field in ("@VERSION@", "@SIZE@", "@SHLIBS@"):

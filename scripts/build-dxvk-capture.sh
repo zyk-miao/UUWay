@@ -9,6 +9,11 @@ revision=70d7508c01201ed3d4bfb33da42ba834eafe3857
 mkdir -p "$repo_dir/build/dxvk-capture"
 exec 9>"$repo_dir/build/dxvk-capture/build.lock"
 flock -n 9 || { printf 'Private DXVK build already running\n' >&2; exit 1; }
+cross_file="$repo_dir/config/dxvk-capture-win64.ini"
+if [[ "${UURB_USE_SYSTEM_TOOLCHAIN:-0}" == 1 ]]; then
+    cross_file="$repo_dir/config/dxvk-system-win64.ini"
+fi
+# A package build stages the sources itself, so there is nothing to download.
 if [[ "${UURB_ARCH_BUILD:-0}" != 1 ]]; then
     /usr/bin/python3 "$repo_dir/scripts/prepare-dxvk-capture.py"
 fi
@@ -32,7 +37,7 @@ if ! cmp -s "$repo_dir/src/dxvk_capture_hook.h" "$source_dir/src/dxgi/dxgi_uurb_
 fi
 if [[ "${UURB_ARCH_BUILD:-0}" == 1 ]]; then
     cross_file="$repo_dir/config/dxvk-capture-win64-arch.ini"
-else
+elif [[ "${UURB_USE_SYSTEM_TOOLCHAIN:-0}" != 1 ]]; then
     export PATH="$repo_dir/scripts:$repo_dir/build/dxvk-capture/toolchain/usr/bin:$PATH"
     cross_file="$repo_dir/config/dxvk-capture-win64.ini"
 fi

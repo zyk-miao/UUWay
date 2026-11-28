@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check the uuway .deb the way a user meets it, inside a clean Ubuntu 24.04 (root, no GPU,
+# Check the uuway .deb the way a user meets it, inside a clean Ubuntu release (root, no GPU,
 # no Wine, no desktop session).  packaging/test-deb.sh runs this in a throwaway container.
 #
 #     packaging/container-test.sh /path/uuway_X_amd64.deb
@@ -7,6 +7,8 @@
 # What a container cannot show (live capture, NVENC, the phone) is covered by the manual
 # acceptance on a real machine; everything that does not need a GPU is asserted here.
 set -uo pipefail
+. /etc/os-release
+export VERSION_ID
 
 deb="${1:?usage: container-test.sh path/to/uuway.deb}"
 export DEBIAN_FRONTEND=noninteractive
@@ -78,6 +80,13 @@ need.add('build/native-presenter/uu-pipewire-dmabuf-probe')
 have = {str(path.relative_to('/usr/lib/uuway')) for path in pathlib.Path('/usr/lib/uuway/build').rglob('*') if path.is_file()}
 missing, extra = sorted(need - have), sorted(have - need - {f'build/helpers/{n}' for n in (
     'uu-clipboard-bridge', 'uu-clipboard-files.exe', 'uu-conpty.dll', 'uu-terminal-bridge', 'uu-terminal-proxy.exe')})
+extra = [path for path in extra if not path.startswith('build/backends/') and not path.startswith('build/compat/ubuntu26/')]
+for backend in ('nvidia', 'amd'):
+    for required in (f'build/backends/{backend}/native-presenter',
+                     f'build/backends/{backend}/dxvk-capture/stage',
+                     f'build/backends/{backend}/helpers'):
+        if not any(path.startswith(required + '/') for path in have):
+            missing.append(required)
 sys.exit(f'missing {missing}\nunexpected {extra}' if missing or extra else 0)
 PY
 
@@ -87,7 +96,17 @@ elf_missing() {
     # the Fcitx5 libraries (the add-on is only ever loaded by fcitx5, which has them).
     local file
     while IFS= read -r file; do
-        [ "$(head -c4 "$file" | tail -c3)" = ELF ] || continue
+        # The package carries both Ubuntu FFmpeg ABIs. Only the host-matching
+        # AMD files are loaded, so the other ABI is intentionally unresolved.
+        if [[ "${VERSION_ID:-}" != 26.04 && "$file" == "$lib/build/compat/ubuntu26/"* ]]; then
+            continue
+        fi
+        if [[ "${VERSION_ID:-}" == 26.04 && "$file" != "$lib/build/compat/ubuntu26/"* ]]; then
+            case "$(basename "$file")" in
+                uurb-nvenc-encode.dll.so|uu-pipewire-native-probe|uu-vaapi-probe) continue ;;
+            esac
+        fi
+        [ "$(od -An -tx1 -N4 "$file" | tr -d ' \n')" = 7f454c46 ] || continue
         ldd "$file" 2>/dev/null | awk -v f="$file" '/not found/ {print f ": " $1}'
     done < <(find "$lib" -type f)
 }
@@ -109,6 +128,8 @@ PY
 check "uuway --version reports the package version" bash -c "uuway --version | grep -F \"\$(dpkg-query -W -f='\${Version}' uuway)\""
 check "uuway --help lists setup, refresh, doctor, uninstall" bash -c "uuway --help | grep -q setup && uuway --help | grep -q refresh && uuway --help | grep -q doctor && uuway --help | grep -q uninstall"
 check "the console starts from the installed tree through its /usr/bin link (GTK bindings, assets)" bash -c "runuser -u tester -- env HOME=/home/tester uuway-console --status | grep -q 'UUWay 状态与能力'"
+check "the console renders with the installed GTK and SVG/icon dependencies" \
+    as_user timeout 30 env GDK_BACKEND=x11 GIO_USE_VFS=local xvfb-run -a uuway-console --smoke-test
 
 section "Per-user runtime from the read-only tree (what 'uuway setup' does after the UU install)"
 as_user mkdir -m 700 -p /home/tester/.local/share/uuway/releases
@@ -121,6 +142,13 @@ check "the bundle is owned by the user (the capture producer must be)" bash -c "
     [ \"\$(stat -c %U '$bundle/capture/uu-pipewire-native-probe')\" = tester ] && [ \"\$(stat -c %a '$bundle/capture/uu-pipewire-native-probe')\" = 700 ]"
 check "repacking gives the same content address" bash -c "
     runuser -u tester -- env HOME=/home/tester /usr/bin/python3 $lib/scripts/package-uu-native-runtime.py package --with-input /home/tester/.local/share/uuway/releases | /usr/bin/python3 -c \"import json,sys; assert json.load(sys.stdin)['bundle'] == '$bundle'\""
+for backend in nvidia amd; do
+    check "the $backend backend can be selected from the dual-backend package" bash -c "
+        runuser -u tester -- env HOME=/home/tester /usr/bin/python3 $lib/scripts/package-uu-native-runtime.py package --with-input --backend $backend /home/tester/.local/share/uuway/releases-$backend > /tmp/package-$backend.json &&
+        b=\$(/usr/bin/python3 -c \"import json; print(json.load(open('/tmp/package-$backend.json'))['bundle'])\") &&
+        runuser -u tester -- /usr/bin/python3 $lib/scripts/package-uu-native-runtime.py verify \"\$b\" >/dev/null &&
+        grep -q '\"backend\": \"$backend\"' \"\$b/manifest.json\""
+done
 
 section "Service units from the installed tree"
 as_user mkdir -m 700 -p /home/tester/.local/share/wineprefixes/uu-remote /home/tester/.local/state/uurb
@@ -140,7 +168,9 @@ check "re-running the installer over its own units succeeds (upgrade path)" as_u
 
 section "uuway command in a machine that has no GPU, Wine or desktop"
 check "doctor reports the missing pieces and exits non-zero" bash -c "
-    ! runuser -u tester -- env HOME=/home/tester uuway doctor > /tmp/doctor.txt; grep -q 'NVIDIA' /tmp/doctor.txt && grep -q 'WineHQ' /tmp/doctor.txt"
+    if runuser -u tester -- env HOME=/home/tester uuway doctor > /tmp/doctor.txt; then cat /tmp/doctor.txt; exit 1; fi
+    cat /tmp/doctor.txt
+    grep -q 'NVIDIA' /tmp/doctor.txt && grep -q 'Wine 11.0' /tmp/doctor.txt"
 mkdir -p /tmp/fakebin
 printf '#!/bin/sh\necho "GPU 0: Fake GPU (UUID: GPU-test)"\n' > /tmp/fakebin/nvidia-smi
 chmod +x /tmp/fakebin/nvidia-smi

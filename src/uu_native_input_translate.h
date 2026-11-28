@@ -12,6 +12,49 @@ struct uurb_native_events {
     size_t count;
     int keyboard;
 };
+
+/* The output the pointer is confined to.
+ *
+ * The wire carries Win32 SendInput coordinates: 0..65535 across the desktop.
+ * The compositor maps a uinput absolute device proportionally -- it divides the
+ * raw value by the device's own ``absinfo.maximum`` and scales the result over
+ * the whole workspace -- so the range is what decides which part of the desktop
+ * the pointer can reach. Ranging the device over just this output's pixels
+ * confines it, and it is the caller's job to refuse an output that does not
+ * start at the workspace origin, because the mapping has no translation.
+ */
+struct uurb_native_pointer_map {
+    int mapped;                              /* 0 = legacy whole-desktop range */
+    int width, height;                       /* output size, in its own pixels */
+};
+
+/* Device maximum for one axis: the output's last pixel.
+ *
+ * Then the compositor's proportional mapping covers exactly this output, since
+ * ``absinfo.maximum`` is the value it treats as the far edge of the range.
+ * Passing the output *size* here instead would let the pointer reach one pixel
+ * past its right edge, which is the first pixel of whatever comes next. */
+static inline int uurb_native_pointer_max(int span)
+{
+    return span > 1 ? span - 1 : 0;
+}
+
+/* One wire coordinate, as a position inside the mapped output.
+ *
+ * The phone's whole width becomes the whole output, so a tap the user aimed at
+ * the right edge lands on the output's last pixel and a tap in the middle lands
+ * in the middle. Values outside the wire range are clamped, never wrapped. */
+static inline int uurb_native_pointer_axis(const struct uurb_native_pointer_map *map, int raw, int span)
+{
+    if (!map->mapped) {
+        if (raw < 0) return 0;
+        return raw > 65535 ? 65535 : raw;
+    }
+    if (raw < 0) raw = 0;
+    if (raw > 65535) raw = 65535;
+    return (int)(((long long)raw * uurb_native_pointer_max(span) + 32767) / 65535);
+}
+
 static inline void uurb_emit(struct uurb_native_events *out, unsigned type, unsigned code, int value)
 {
     out->events[out->count++] = (struct input_event){.type = type, .code = code, .value = value};
@@ -47,8 +90,11 @@ static inline unsigned uurb_evdev_key(unsigned scan, unsigned extended, unsigned
     }
 }
 
-static inline int uurb_native_translate(const uurb_x11_input_event *in, struct uurb_native_events *out)
+static inline int uurb_native_translate(const uurb_x11_input_event *in, struct uurb_native_events *out,
+                                        const struct uurb_native_pointer_map *pointer_map)
 {
+    static const struct uurb_native_pointer_map whole_desktop = {0, 0, 0};
+    if (!pointer_map) pointer_map = &whole_desktop;
     memset(out, 0, sizeof(*out));
     unsigned flags = in->flags;
     if (in->type == UURB_X11_INPUT_KEYBOARD) {
@@ -59,9 +105,6 @@ static inline int uurb_native_translate(const uurb_x11_input_event *in, struct u
         out->keyboard = 1;
         uurb_emit(out, EV_KEY, key, !(flags & UURB_KEYEVENTF_KEYUP));
     } else if (in->type == UURB_X11_INPUT_MOUSE) {
-        /* First runtime supports one captured output. The compositor maps the
-         * full normalized absolute range; multi-output mapping must negotiate
-         * a matching topology before this backend is activated there. */
         const unsigned move = 1, absolute = 0x8000, wheel = 0x800, hwheel = 0x1000;
         const unsigned xdown = 0x80, xup = 0x100;
         if (flags & ~0xf9ffu || in->virtual_key || in->scan_code) return 0;
@@ -74,9 +117,11 @@ static inline int uurb_native_translate(const uurb_x11_input_event *in, struct u
          * button-down/up events without MOVE. */
         if (flags & move) {
             if (flags & absolute) {
-                int x = in->x < 0 ? 0 : in->x > 65535 ? 65535 : in->x;
-                int y = in->y < 0 ? 0 : in->y > 65535 ? 65535 : in->y;
-                uurb_emit(out, EV_ABS, ABS_X, x); uurb_emit(out, EV_ABS, ABS_Y, y);
+                /* The device is ranged to the mapped output, so the wire's
+                 * 0..65535 becomes a position inside that output and cannot
+                 * reach a screen the phone is not showing. */
+                uurb_emit(out, EV_ABS, ABS_X, uurb_native_pointer_axis(pointer_map, in->x, pointer_map->width));
+                uurb_emit(out, EV_ABS, ABS_Y, uurb_native_pointer_axis(pointer_map, in->y, pointer_map->height));
             } else {
                 if (in->x < -32768 || in->x > 32767 || in->y < -32768 || in->y > 32767) return 0;
                 uurb_emit(out, EV_REL, REL_X, in->x); uurb_emit(out, EV_REL, REL_Y, in->y);

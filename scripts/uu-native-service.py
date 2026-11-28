@@ -11,6 +11,7 @@ import signal
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +20,9 @@ from desktop_backend import plasma_wayland
 spec = importlib.util.spec_from_file_location('native_service_trial', ROOT / 'scripts/uu-native-trial.py')
 trial = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(trial)
+# Some graphical-session managers start `systemd --user` before importing the
+# desktop environment, leaving long-lived services without the session bus.
+trial.graphical_session_environment()
 
 DISPLAY_REMAP_FAILURE = 'Native display remap requires restart'
 DISPLAY_REMAP_LIMIT = 3
@@ -61,6 +65,7 @@ class TerminalBridge:
     def start(self):
         # A missing compatibility payload must not prevent screen sharing;
         # terminal support is optional until the normal installer supplies it.
+        self._restore_missing_proxy()
         try:
             compatible = (self.helper.is_file() and os.access(self.helper, os.X_OK) and
                           self.proxy.is_file() and self.compat_proxy.is_file() and
@@ -117,6 +122,24 @@ class TerminalBridge:
                 self.stop()
                 return False
         return True
+
+    def _restore_missing_proxy(self):
+        """UU updates omit PowerShell; restore our entrypoint only if absent."""
+        if self.proxy.exists() or self.proxy.is_symlink() or not self.proxy.parent.is_dir():
+            return
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=self.proxy.parent, prefix='.uurb-terminal-', delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(self.compat_proxy.read_bytes())
+                os.fchmod(stream.fileno(), 0o755)
+            # A concurrent vendor/user file wins, including a dangling symlink.
+            os.link(temporary, self.proxy)
+        except OSError:
+            pass
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def _install_mux_proxy(self):
         """Put the proxy on psmux's PowerShell path, keeping Wine's placeholder.
@@ -540,12 +563,21 @@ def text_endpoint(config, config_directory):
 
 
 def run(config_path, preserve_display_session=False, allow_display_reconfigure=False):
-    if plasma_wayland() and (preserve_display_session or allow_display_reconfigure):
-        raise ValueError('KDE display reconfiguration has no rollback backend')
+    # Plasma rolls a layout change back through KScreen, so a bundle carrying
+    # the native display bridge may service remote reconfigure requests there.
+    # Recreating an *exclusive* layout still needs Mutter, so that mode stays
+    # closed on Plasma.
+    if plasma_wayland() and preserve_display_session:
+        raise ValueError('KDE cannot recreate an exclusive display session')
     trial.private_directory(config_path.parent)
     config = trial.state_tools.read_private(config_path)
     names = {'schema', 'prefix', 'bundle', 'restore_state', 'state_parent', 'text_socket', 'cursor_mode'}
-    if set(config) != names or config['schema'] != 1 or config['cursor_mode'] not in ('metadata', 'embedded', 'composited'):
+    # The installer records the GPU backend for the package/console.  Keep the
+    # key optional so a rollback to an older source-only bundle, which did not
+    # write it, still starts.
+    if (set(config) not in (names, names | {'backend'}) or config['schema'] != 1 or
+            config['cursor_mode'] not in ('metadata', 'embedded', 'composited') or
+            config.get('backend') not in (None, 'nvidia', 'amd')):
         raise ValueError('Unreviewed native service configuration')
     for name in names - {'schema', 'cursor_mode'}:
         if not isinstance(config[name], str) or not Path(config[name]).is_absolute():
@@ -557,10 +589,10 @@ def run(config_path, preserve_display_session=False, allow_display_reconfigure=F
     # console survived in JSON but never reached HKCU after a restart.
     apply_desktop_image(Path(config['prefix']), config_path.parent)
     # Expose the native display catalogue to UU so its mode list stays
-    # complete.  The native bridge is read-only by default; only an explicit
-    # opt-in enables remote writes to Mutter.
+    # complete.  This is the endpoint UU enumerates monitors and outputs from;
+    # which compositor sits behind it is the display service's business.
     display_socket = (Path(config['state_parent']) / 'display.sock'
-                      if verified.get('native_display_included') and not plasma_wayland() else None)
+                      if verified.get('native_display_included') else None)
     preserve_display_session = bool(preserve_display_session and allow_display_reconfigure)
     backend, endpoint = text_configuration(config, config_path.parent)
     stopping = False
@@ -592,6 +624,15 @@ def run(config_path, preserve_display_session=False, allow_display_reconfigure=F
                 return
             except RuntimeError as error:
                 # Cleanup failures remain fail-closed, even during shutdown.
+                if str(error) in (trial.VENDOR_UPDATE_RESTART, trial.VENDOR_UPDATE_ROLLBACK):
+                    if stopping:
+                        return
+                    terminal_bridge.stop()
+                    if terminal_bridge.start():
+                        trial.event('native_terminal_bridge_ready')
+                    trial.event('native_service_vendor_update_restart' if str(error) == trial.VENDOR_UPDATE_RESTART
+                                else 'native_service_vendor_update_rollback_restart')
+                    continue
                 if str(error) != DISPLAY_REMAP_FAILURE:
                     raise
                 if stopping:

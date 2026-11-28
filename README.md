@@ -1,75 +1,159 @@
-# UUWay for Manjaro KDE
+<div align="center">
 
-**在 Manjaro KDE Plasma Wayland 上运行网易 UU 远程的 Linux 被控端。** 本仓库是 [GaryOAO/UUWay](https://github.com/GaryOAO/UUWay) 的 Manjaro KDE 适配分支：通过 Wine 运行官方 Windows 被控端，并使用 KDE 屏幕共享 Portal、PipeWire、NVIDIA GPU 编码及原生输入服务对接 Linux 桌面。
+<img src="docs/images/hero.zh.svg" alt="UUWay：网易 UU 远程 Linux 被控端" width="100%">
 
-> 本项目是**被控端**，只能让其他设备远程连接本机；不能在 Linux 上主动控制别人的 UU 设备。请在其他电脑或手机上使用 UU 官方控制端连接。
+[简体中文](README.md) · [English](README.en.md)
 
-[English](README.en.md) · [Manjaro KDE 适配记录](docs/manjaro-kde.md) · [AUR 构建与测试记录](docs/aur-manjaro-kde.md)
+![Ubuntu](https://img.shields.io/badge/Ubuntu-E95420?logo=ubuntu&logoColor=white)
+[![Debian](https://img.shields.io/badge/Debian-A81D33?logo=debian&logoColor=white)](docs/linux-packages.md)
+[![Fedora](https://img.shields.io/badge/Fedora-51A2DA?logo=fedora&logoColor=white)](docs/linux-packages.md)
+[![Arch Linux](https://img.shields.io/badge/Arch_Linux-1793D1?logo=archlinux&logoColor=white)](docs/linux-packages.md)
+<br>
+![GNOME Wayland](https://img.shields.io/badge/GNOME-Wayland-4A86CF?logo=gnome&logoColor=white)
+![NVIDIA NVENC](https://img.shields.io/badge/NVIDIA-NVENC-76B900?logo=nvidia&logoColor=white)
+![AMD VA-API](https://img.shields.io/badge/AMD-VA--API-ED1C24?logo=amd&logoColor=white)
+![Wine](https://img.shields.io/badge/Wine-A30000)
+![License AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-0ea5e9)
 
-## 状态与限制
+</div>
 
-**KDE 支持仍属实验性。** 2026-10-14 在一台独立的 Manjaro KDE 测试机上，已验证 AUR 源码构建、pacman 安装、UU 登录、屏幕及输入授权、桥接服务启动，以及 2560 × 1600 桌面的 DMA-BUF 采集和 H.264 编码/解码（画面非全黑）。`uuway doctor` 为 0 失败、0 警告。**这不等于已完成从另一台设备发起的端到端远控验收。** 本机曾显示画面，但鼠标移动引发的黑屏闪烁仍待真实远控复测；声音也曾出现刺耳噪声，不能保证音频可用。
+UUWay 让官方 Windows 版 UU 远程被控端在 Linux 上运行，用手机或其他设备控制你的桌面。UU 程序文件保持原样，画面、输入和显示管理由 Linux 原生组件适配。
 
-| 功能 | Manjaro KDE 状态 |
+## UU 功能适配
+
+以下 UU 常用功能均已在 Linux 侧适配，具体限制见[支持范围](#支持范围)。
+
+| UU 功能 | Linux 适配 |
 | --- | --- |
-| 本机作为 UU 被控端、登录与后台服务 | 已在测试机安装并启动；远控连接待验收 |
-| 物理屏幕采集、NVIDIA H.264 硬件编码 | 独立采集及编码/解码测试通过 |
-| 鼠标、键盘与中文输入 | 本机输入服务及 Fcitx5 插件已启动；实际远控需测试 |
-| 文本剪贴板、远程终端与文件传输 | 已接入原项目功能；KDE 上的完整远控流程尚未验收 |
-| 远程调整分辨率/缩放 | KDE 配置为只读；请在本机系统设置中调整 |
-| UU 超级屏（Windows 虚拟显示器） | 不支持；请共享现有物理显示器 |
-| 登录界面或无人登录时的远控 | 不支持；需要先进入 Plasma Wayland 桌面 |
-| 本机远控其他 UU 设备 | 不支持；UUWay 不是控制端 |
+| 画面串流 | H.264 / HEVC，NVIDIA NVENC 或 AMD VA-API |
+| 鼠标指针 | 同步本机真实光标的主题、位置和形状 |
+| 键盘与鼠标 | 键鼠控制，支持 Win / ⌘ 键 |
+| 手机输入法 | 通过 Fcitx5 向当前输入框提交中文等文字 |
+| 多显示器 | 各屏独立采集，控制端可切换屏幕 |
+| 分辨率、刷新率、缩放 | 选择 Linux 公布的模式，切换失败自动回滚 |
+| 超级屏 | 创建虚拟显示器、独占显示，退出或异常结束后恢复原屏 |
+| 远程终端 | Linux 登录 shell，可多开，离开页面后会话继续运行 |
+| 剪贴板 | 文本双向同步 |
+| 文件传输 | 手机与 Linux 双向传输；其他设备发来的文件映射到 Linux 接收目录 |
 
-目前的 KDE 服务要求**一个已启用、未镜像、未旋转的物理显示器**。UU 在 Wine 中使用的 Xvfb 是内部运行环境，不是要共享的屏幕；首次授权请选择真实显示器。多屏、虚拟屏和无显示器环境不在已验证范围内。其他限制与历史测试见 [Manjaro KDE 适配记录](docs/manjaro-kde.md)。
+**UUWay 控制台**另提供服务、输入、显示器、文件目录和软件更新管理，支持手动/自动检查更新，确认后才安装。
 
 ## 安装
 
-准备 Manjaro/Arch **Plasma Wayland** 会话、支持 NVENC 的 NVIDIA 显卡及驱动、已启用的 multilib 仓库，以及自行从官方渠道取得的 UU 远程 **Windows 安装程序**。AUR 构建使用本机 pacman 的 CUDA 开发头文件；经过验证的测试机构建环境为 CUDA 13.3、系统 Wine 11.17。运行时另将经过哈希校验的 WineHQ **11.0** 放在 `/opt/uuway/wine-11.0`，不会替换系统 Wine：GPU 桥接依赖该版本的私有协议。构建需要下载 Wine 等源码/归档，安装后约占 1.5 GB。具体依赖与版本边界见 [AUR 文档](docs/aur-manjaro-kde.md)。
+主线使用 **GNOME Wayland** 桌面，搭配支持 NVENC 的 NVIDIA 显卡或支持 H.264/HEVC VA-API 的 AMD 显卡。Ubuntu 24.04 / GNOME 46 是参考环境，Ubuntu 26.04 也已有适配和实测。桌面须保持登录；无显示器时需有可用的桌面输出，例如显示器诱骗器。
 
-用 AUR 助手安装：
+1. 从 [Releases](https://github.com/GaryOAO/UUWay/releases/latest) 下载 `.deb`。
+2. 安装并以普通用户运行向导：
 
-```bash
-yay -S uuway-git
-```
+   ```bash
+   sudo apt install ./uuway_*_amd64.deb
+   uuway setup
+   ```
 
-或手动构建：
+3. 向导会先查找下载目录中的 UU Windows 安装包，找不到时从 UU 官方下载。也可用 `uuway setup --installer 路径` 指定本地安装包。按提示登录 UU，允许屏幕共享和文字服务。完成后从应用菜单打开 **UUWay 控制台**，即可在控制端连接。
 
-```bash
-git clone https://aur.archlinux.org/uuway-git.git
-cd uuway-git
-makepkg -si
-```
+Ubuntu 安装包同时带有 Ubuntu 24.04 和 26.04 的 FFmpeg ABI，安装后会按本机系统自动选择 AMD 运行时；其他发行版请选用[对应安装包](docs/linux-packages.md)，遇到依赖差异也可[从源码构建](docs/build.md)。向导会安装并固定 Wine 11、验证编码后端、配置用户服务；可重复运行。优先选择 NVIDIA，验证失败后尝试 AMD，不会安装或切换显卡驱动。Fcitx5 插件首次启用后需重启输入法：`fcitx5 -r`。
 
-随后在**被控机器已登录的 Plasma Wayland 桌面终端**中，以普通用户运行（不要给 `uuway setup` 加 `sudo`）：
+## 常用操作
 
 ```bash
-uuway doctor
-uuway setup --installer /path/to/UURemote_Setup.exe
-uuway doctor
+uuway doctor                  # 检查环境和服务
+uuway update                  # 检查更新
+uuway update install          # 安装更新
+uuway update status           # 查看更新结果
+uuway update rollback         # 回滚更新
+uuway refresh --restart-display # 重载显示服务，会移除现有超级屏
 ```
 
-向导会要求你在 UU 窗口登录、在 KDE 屏幕共享对话框中选择物理显示器并保存授权，以及允许输入/剪贴板授权；系统输入规则可能需要管理员确认。安装包**不包含** UU 安装程序或你的账户数据。不要把另一台机器的 Wine 前缀、登录数据或 Portal 授权文件复制过来。
+控制台默认在打开期间每 6 小时检查一次更新，可关闭自动检查。更新会短暂断开远程连接。安装包用户可直接更新，系统会选择对应发行版的包；源码安装请更新源码后重新构建。
 
-安装后可从应用菜单打开 **UUWay 控制台**，也可从 KDE 托盘启动、重启或停止本机远控；桌面登录时托盘会自动启动。使用 `uuway doctor` 查看本机状态，用 `systemctl --user status uu-native-bridge uu-native-text` 查看服务。AUR 升级由 pacman/AUR 助手完成，随后运行 `uuway refresh`；基于 Ubuntu `.deb`/`apt` 的 `uuway update install` 和 `rollback` **不适用于 Manjaro**。源码版的 `./install.sh` 同样不是 Manjaro 安装入口。
+UU 被控端自身升级也会保留程序恢复点；安装失败或新版未通过启动、采集检查时自动回退，账号、下载和用户配置保留。见[升级恢复机制](docs/vendor-upgrade-recovery.md)。
 
-`uuway autologin on` 只处理上游使用的 **GDM**，不会替你配置 KDE 常见的 SDDM。如果需要重启后无人值守上线，请自行评估并配置桌面自动登录的安全风险；停在登录界面时 UUWay 不在线。
+仅远程使用可手动启用 `uuway autologin on`，让 GDM 自动登录并在桌面退出后重新登录；任何能接触机器的人也能进入桌面，启用前请了解这一影响。关闭：`uuway autologin off`。
 
-### 采集没有画面
+卸载：先运行 `uuway uninstall`，再运行 `sudo apt remove uuway`。Wine 前缀和 UU 登录信息会保留。
 
-屏幕共享授权成功不代表 PipeWire 已送出帧。测试机曾出现仅剩“虚拟输出”、采集无帧的情况；重启 WirePlumber 后声音设备与采集均恢复。**这会中断当前媒体连接**，确认可接受时再执行：
+## 支持范围
+
+当前提供以下 **x86_64 原生安装包**，均包含 NVIDIA NVENC 和 AMD VA-API 后端：
+
+| 发行版 | 安装包 | 当前支持状态 |
+| --- | --- | --- |
+| Ubuntu 24.04 | `.deb` | 主要维护与日常使用环境 |
+| Ubuntu 26.04 | `.deb` | 已有社区真机实测 |
+| Debian 13 (trixie) | `.deb` | 实验性支持 |
+| Fedora 44 / 45 | 共用 `.rpm` | 实验性支持 |
+| Arch Linux | `.pkg.tar.zst` | 实验性支持 |
+
+Debian、Fedora 和 Arch 已通过构建、干净环境安装、库依赖及自动更新/回滚检查；实际桌面与 GPU 串流仍待真机反馈。安装方法和包的选择见[各发行版安装说明](docs/linux-packages.md)。Arch 衍生发行版需要分别验证。
+
+桌面适配范围：
+
+- **GNOME Wayland**：主线支持，提供多屏、分辨率/刷新率/缩放切换和超级屏。
+- **Hyprland**：[单屏实验支持](docs/hyprland.md)，支持采集和基础键鼠控制；暂不支持远程修改显示模式、多屏和超级屏。
+- **KDE Plasma / X11**：暂不在主线支持范围内；KDE 的早期社区分支反馈见 [#14](https://github.com/GaryOAO/UUWay/issues/14)。
+
+<details>
+<summary>历史社区实测与排错记录</summary>
+
+以下记录对应当时的版本和环境，当前支持状态以上方列表为准。
+
+| 环境 | 当时的版本与反馈 | 来源 |
+| --- | --- | --- |
+| Ubuntu 26.04.1 / GNOME Wayland / AMD Radeon 780M | Wine 11.0 / UU 4.42.1；已合入 Python 3.14 文字服务适配和 OSC 3008 终端修复 | [#4](https://github.com/GaryOAO/UUWay/pull/4) |
+| Debian 13 / GNOME 48.7 / NVIDIA RTX 3090 | UUWay 1.2.0；启动卡住经本地源码调整解决，具体改动未提供 | [#15](https://github.com/GaryOAO/UUWay/issues/15) |
+| Manjaro / Plasma KWin 6.7.4 / NVIDIA RTX 4060 Laptop | 社区 KDE 分支 `60f5c8c`；当时仅验证单屏，多屏需临时关闭副屏 | [#14](https://github.com/GaryOAO/UUWay/issues/14) |
+
+</details>
+
+欢迎提交[兼容性报告](https://github.com/GaryOAO/UUWay/issues/new?template=compatibility-report.yml)或 [PR](https://github.com/GaryOAO/UUWay/compare)。
+
+- 最多 8 块活动显示器；暂不支持镜像布局、旋转和 Intel 单显卡编码。AMD 使用内存中转，NVIDIA 使用 GPU 零拷贝链路。
+- 超级屏仍可能出现双光标。分辨率、刷新率和串流性能取决于显示模式、驱动及硬件，最高 144 Hz 模式不代表串流帧率保证。
+- 只服务已登录的桌面会话，不支持 GDM 登录界面。显示布局临时应用；永久布局请在 GNOME 设置中保存。
+
+## 工作原理
+
+账号、连接和码率协商仍由 UU 处理。图中的 GPU 零拷贝链路适用于 NVIDIA；AMD 使用内存中转。
+
+<img src="docs/images/architecture.zh.svg" alt="UUWay architecture" width="100%">
+
+<img src="docs/images/video-pipeline.zh.svg" alt="UUWay video pipeline (NVIDIA)" width="100%">
+
+## 开发
 
 ```bash
-systemctl --user restart wireplumber.service
-uuway setup --only portal --force portal
+git clone https://github.com/GaryOAO/UUWay.git
+cd UUWay
+./install.sh --installer ~/Downloads/UURemote_Setup.exe
 ```
 
-再次授权时仍需选择物理屏幕。排错步骤见 [AUR 文档](docs/aur-manjaro-kde.md)。
+[构建与排错](docs/build.md) · [架构设计](docs/design.md) · [超级屏与故障恢复](docs/super-screen-lifecycle.md) · [AMD 后端](docs/amd-vaapi.md)
 
-## 原理与项目来源
+## 贡献者
 
-UUWay 让 UU 的官方 Windows 被控端继续处理账号、连接与码率协商，同时把桌面画面、编码和输入接到 Linux 原生组件。此 fork 为 Plasma Wayland 增加了 KDE 专用的只读显示模式、原生 AUR 构建与 KDE 托盘适配。更详细的接口与实现见 [设计说明](docs/design.md)和[版本审计](docs/releases/4.42.0.2770-native-review.md)。
+感谢所有参与代码贡献、测试和问题反馈的朋友。
 
-上游项目：[GaryOAO/UUWay](https://github.com/GaryOAO/UUWay)；更早的设计源自 Lachlan Chen 的 [uu-remote-ubuntu-bridge](https://github.com/lachlanchen/uu-remote-ubuntu-bridge)。感谢原作者及 Wine、DXVK、PipeWire 等项目。Ubuntu/GNOME 用户应查阅上游文档，**不要**把上游 `.deb` 当作本 fork 的 Manjaro 安装包。
+<p align="center">
+<a href="https://github.com/GaryOAO/UUWay/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=GaryOAO/UUWay" alt="UUWay 贡献者">
+</a>
+</p>
 
-本仓库的主项目许可证见 [LICENSE](LICENSE)（AGPL-3.0）；随包使用的第三方组件保留各自许可证。本项目与网易无关，不分发 UU 官方程序文件。
+## Star 历史
+
+<p align="center">
+<a href="https://www.star-history.com/?repos=GaryOAO%2FUUWay&amp;type=date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=GaryOAO/UUWay&amp;type=Date&amp;theme=dark">
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=GaryOAO/UUWay&amp;type=Date">
+    <img src="https://api.star-history.com/svg?repos=GaryOAO/UUWay&amp;type=Date" alt="UUWay Star History" width="800">
+  </picture>
+</a>
+</p>
+
+## 许可证与致谢
+
+[GNU AGPL-3.0](LICENSE)。UUWay 是独立的非官方项目，与网易无关。
+
+源于 [uu-remote-ubuntu-bridge](https://github.com/lachlanchen/uu-remote-ubuntu-bridge)，并建立在 [Wine](https://www.winehq.org/)、[DXVK](https://github.com/doitsujin/dxvk)、PipeWire 与 Mutter 之上。

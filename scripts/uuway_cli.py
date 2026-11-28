@@ -31,21 +31,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import uuway_update  # noqa: E402
 import uuway_update_apply as update_checks  # noqa: E402
-from desktop_backend import plasma_wayland, wine_bin_directory  # noqa: E402
+import uuway_platform as platform  # noqa: E402
+import uuway_installer  # noqa: E402
+import uuway_wine_archive  # noqa: E402
+from native_desktop import backend_name, HyprlandDisplay  # noqa: E402
+from desktop_backend import plasma_wayland  # noqa: E402
+from uu_program import ensure_program_entrypoint  # noqa: E402
 
 PYTHON = '/usr/bin/python3'
-WINE_DIR = wine_bin_directory()
+WINE_DIR = platform.wine_directory()
 WINE_SERIES = 'wine-11.0'
-WINE_PIN = Path('/etc/apt/preferences.d/uuway-wine')
-CUDA_HEADER = (Path('/opt/cuda/include/cuda.h') if Path('/var/lib/pacman/local').is_dir()
-               else Path('/usr/local/cuda/include/cuda.h'))
+WINE_PIN = platform.wine_pin_path()
 SERVICES = ('uu-native-display', 'uu-native-text', 'uu-native-bridge')
-
-
-def desktop_services():
-    return tuple(name for name in SERVICES if name != 'uu-native-display' or not plasma_wayland())
-
-
 GDM_CONFIGS = (Path('/etc/gdm3/custom.conf'), Path('/etc/gdm/custom.conf'))  # Debian/Ubuntu, Fedora/Arch
 AUTOLOGIN_KEYS = ('AutomaticLoginEnable', 'AutomaticLogin')
 TIMED_KEYS = ('TimedLoginEnable', 'TimedLogin', 'TimedLoginDelay')
@@ -63,9 +60,12 @@ UPDATE_RESUME_UNIT = 'uuway-update-resume'  # the one-shot that finishes an upda
 UPDATE_STALE_DAYS = 14
 SERVICE_MARKER = '# Managed by UURB native installer;'
 DESKTOP_MARKER = '# Managed by UUWay console installer'
+AMD_DESKTOP_MARKER = '# Managed by UUWay AMD\n'
 FCITX_MARKER = '# Managed by uuway setup'
 HELPERS = ('uu-clipboard-bridge', 'uu-clipboard-files.exe', 'uu-conpty.dll',
            'uu-terminal-bridge', 'uu-terminal-proxy.exe')
+GPU_BACKENDS = ('nvidia', 'amd')
+GPU_BACKEND_ENV = 'UURB_BACKEND'
 FCITX_CONF = '''{marker}
 [Addon]
 Name=UU Bridge native text input
@@ -135,6 +135,7 @@ class Context:
         self.config_dir = self.home / '.config/uurb'
         self.releases = self.home / '.local/share/uuway/releases'
         self.restart_bridge = False
+        self.restart_display = False
 
     @property
     def app_dir(self):
@@ -161,10 +162,7 @@ class Context:
         return self.home / '.config/systemd/user'
 
     def wine_env(self, **extra):
-        values = dict(WINEPREFIX=str(self.prefix), WINEDEBUG='-all',
-                      WINEDLLOVERRIDES='mscoree,mshtml=')
-        values.update(extra)
-        return dict(os.environ, **values)
+        return dict(os.environ, WINEPREFIX=str(self.prefix), WINEDEBUG='-all', **extra)
 
     def run(self, argv, *, env=None, capture=False, check=True):
         """Show a command and run it; a dry run only shows it."""
@@ -260,16 +258,6 @@ def wine_version(ctx):
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def cuda_header_version(path=CUDA_HEADER):
-    try:
-        with path.open(errors='replace') as stream:
-            header = stream.read(32768)
-    except OSError:
-        return None
-    match = re.search(r'^#\s*define\s+CUDA_VERSION\s+(\d+)\b', header, re.M)
-    return int(match.group(1)) if match else None
-
-
 def refuse_root():
     if os.geteuid() == 0 or os.environ.get('SUDO_USER'):
         raise SetupError('请以普通用户运行，不要使用 sudo 或 root；需要权限的步骤会自己请求。')
@@ -282,28 +270,138 @@ def check_environment(ctx):
         for line in Path('/etc/os-release').read_text().splitlines():
             key, _, value = line.partition('=')
             release[key] = value.strip('"')
-    if release.get('ID') in ('manjaro', 'arch') and plasma_wayland():
-        ok('Arch/Manjaro KDE Plasma Wayland')
-    elif release.get('ID') == 'ubuntu' and release.get('VERSION_ID') == '24.04':
-        ok('Ubuntu 24.04')
+    if (release.get('ID'), release.get('VERSION_ID')) in (('ubuntu', '24.04'), ('ubuntu', '26.04')):
+        ok(release.get('PRETTY_NAME', 'Ubuntu'))
     else:
-        warn(f'UUWay 只在 Ubuntu 24.04 上验证过（当前：{release.get("PRETTY_NAME", "未知")}），继续但不保证可用。')
+        if platform.is_arch():
+            ok(f'{release.get("PRETTY_NAME", "Arch/Manjaro")}（原生包构建）')
+        else:
+            warn(f'当前系统：{release.get("PRETTY_NAME", "未知")}；跨发行版包仍需真机验证。')
     session = os.environ.get('XDG_SESSION_TYPE', '')
     desktop = os.environ.get('XDG_CURRENT_DESKTOP', '')
-    if session != 'wayland' or not ('GNOME' in desktop or plasma_wayland()):
-        raise SetupError(f'请在 GNOME 或 KDE Plasma Wayland 会话里运行（当前：{session or "未知"} / {desktop or "未知"}）。')
-    ok('KDE Plasma Wayland（显示模式只读）' if plasma_wayland() else 'GNOME Wayland 会话')
-    gpus = ctx.probe(['nvidia-smi', '-L'])
-    if gpus.returncode != 0:
-        raise SetupError('没有找到可用的 NVIDIA 显卡驱动。UUWay 需要支持 NVENC 的 NVIDIA 显卡和官方驱动。')
-    ok('NVIDIA 显卡：' + gpus.stdout.splitlines()[0].split(' (UUID')[0])
+    if plasma_wayland():
+        ok('KDE Plasma Wayland（KScreen 显示后端）')
+    elif session != 'wayland' or ('GNOME' not in desktop and backend_name() != 'hyprland'):
+        raise SetupError(f'请在 GNOME Wayland、KDE Plasma Wayland 或 Hyprland 会话里运行'
+                         f'（当前会话：{session or "未知"} / {desktop or "未知"}）。')
+    elif backend_name() == 'hyprland':
+        try:
+            HyprlandDisplay().current()
+        except (ValueError, RuntimeError) as error:
+            raise SetupError(str(error)) from error
+        warn('Hyprland 实验支持：单屏、100% 缩放，暂不支持修改显示模式和超级屏。')
+    else:
+        ok('GNOME Wayland 会话')
+    backend = select_backend(ctx)
+    ctx.backend = backend
+    if backend == 'amd':
+        ok('AMD VA-API 硬件编码（兼容模式，画面经过内存中转）')
+    else:
+        gpus = ctx.probe(['nvidia-smi', '-L'])
+        ok('NVIDIA 显卡：' + (gpus.stdout.splitlines()[0].split(' (UUID')[0]
+                              if gpus.stdout.splitlines() else '驱动可用'))
+
+
+def amd_backend_enabled():
+    marker = ROOT / 'build/encoder-backend'
+    return marker.is_file() and marker.read_text().strip() == 'amd-vaapi'
+
+
+def backend_root(backend):
+    """Locate an immutable backend tree in a package or source checkout."""
+    for root in (ROOT / 'build/backends' / backend, DEB_ROOT / 'build/backends' / backend):
+        if root.is_dir():
+            return root
+    # Old source installs had one tree selected by build/encoder-backend.
+    if backend == 'amd' and amd_backend_enabled():
+        return ROOT / 'build'
+    if backend == 'nvidia' and not amd_backend_enabled() and (ROOT / 'build').is_dir():
+        return ROOT / 'build'
+    return None
+
+
+def backend_available(backend):
+    root = backend_root(backend)
+    if not root:
+        return False
+    if root == ROOT / 'build':
+        return root.is_dir()  # legacy marker layout; probe supplies the capability check
+    return (root / 'native-presenter').is_dir() and (root / 'dxvk-capture').is_dir()
+
+
+def amd_backend_probe(ctx, backend='amd'):
+    root = backend_root(backend) or ROOT / 'build'
+    binary = root / 'native-presenter/uu-vaapi-probe'
+    if root.name == backend and root.parent.name == 'backends':
+        binary = platform.backend_file(root.parents[2], backend, 'uu-vaapi-probe')
+    with tempfile.TemporaryDirectory(prefix='uuway-amd-check-') as directory:
+        return ctx.probe([binary, directory])
+
+
+def probe_backend(ctx, backend):
+    if not backend_available(backend):
+        return False, 'runtime is not installed'
+    if backend == 'nvidia':
+        result = ctx.probe(['nvidia-smi', '-L'])
+        stderr = getattr(result, 'stderr', '')
+        stderr = stderr if isinstance(stderr, str) else ''
+        return result.returncode == 0, stderr[-500:] or 'NVIDIA driver unavailable'
+    result = amd_backend_probe(ctx)
+    stderr = getattr(result, 'stderr', '')
+    stderr = stderr if isinstance(stderr, str) else ''
+    return result.returncode == 0, stderr[-500:] or 'VA-API H.264/HEVC probe failed'
+
+
+def configured_backend(ctx):
+    path = getattr(ctx, 'runtime_config', None)
+    if not isinstance(path, (str, os.PathLike, Path)):
+        return None
+    config = read_json(path)
+    value = config.get('backend') if isinstance(config, dict) else None
+    return value if value in GPU_BACKENDS else None
+
+
+def select_backend(ctx):
+    """Select NVIDIA first, then a verified AMD VA-API runtime.
+
+    UURB_BACKEND is an intentional diagnostic override.  A saved service choice
+    wins over changing hardware so a refresh cannot silently swap transports.
+    """
+    forced = os.environ.get(GPU_BACKEND_ENV, '').strip().lower()
+    if forced:
+        if forced not in GPU_BACKENDS:
+            raise SetupError(f'{GPU_BACKEND_ENV} 只能是 nvidia 或 amd。')
+        ok_backend, detail = probe_backend(ctx, forced)
+        if not ok_backend:
+            raise SetupError(f'强制选择 {forced} 后端失败：{detail}')
+        return forced
+    saved = configured_backend(ctx)
+    if saved:
+        ok_backend, detail = probe_backend(ctx, saved)
+        if not ok_backend:
+            raise SetupError(f'已保存的 {saved} 后端当前不可用：{detail}。如需切换请先删除配置或设置 {GPU_BACKEND_ENV}。')
+        return saved
+    for backend in GPU_BACKENDS:
+        ok_backend, _ = probe_backend(ctx, backend)
+        if ok_backend:
+            return backend
+    raise SetupError('没有检测到可用的 NVIDIA NVENC 或 AMD VA-API 后端；请安装对应显卡驱动后重试。UUWay 不会自动安装或切换显卡驱动。')
+
+
+def backend_for_context(ctx):
+    backend = getattr(ctx, 'backend', None) or configured_backend(ctx)
+    if backend in GPU_BACKENDS:
+        return backend
+    # Keep old launcher/uninstall behavior and source checkouts working before
+    # setup has run; setup itself always calls select_backend first.
+    return 'amd' if amd_backend_enabled() else 'nvidia'
 
 
 # --------------------------------------------------------------------- step: wine
 
 def wine_done(ctx):
     version = wine_version(ctx)
-    return bool(version) and version.startswith(WINE_SERIES) and (plasma_wayland() or WINE_PIN.is_file())
+    return platform.wine_compatible(version) and (platform.private_wine() or WINE_DIR == platform.PRIVATE_WINE or WINE_PIN.is_file())
 
 
 def wine_pin_command(ctx):
@@ -313,14 +411,34 @@ def wine_pin_command(ctx):
 
 def wine_run(ctx):
     version = wine_version(ctx)
-    if plasma_wayland():
-        if version and version.startswith(WINE_SERIES):
-            ok('已找到 WineHQ 11.0；Manjaro 不会写入 apt pin，请自行固定该版本。')
+    if platform.is_arch():
+        if platform.wine_compatible(version):
+            ok('Wine 11.0 官方归档包')
             return
-        raise SetupError('Manjaro 的 Wine 安装与构建目前不能由 apt 向导完成。'
-                         f'需要先准备 WineHQ 11.0（{WINE_DIR / "wine"}）和构建好的运行时；详见 docs/manjaro-kde.md。'
-                         f' 当前 Wine：{version or "未找到"}')
-    if version and version.startswith(WINE_SERIES):
+        info('下载 Arch 官方 Wine 11.0 归档包，安装到 UUWay 独立目录。')
+        ctx.run([PYTHON, ROOT / 'scripts/uuway_wine_archive.py'])
+        if not ctx.dry_run and not platform.wine_compatible(wine_version(ctx)):
+            raise SetupError('Wine 11.0 安装失败。')
+        return
+    if platform.os_release().get('ID') == 'fedora':
+        if ctx.confirm('现在下载官方预编译包，安装固定的 Wine 11.0？'):
+            release = platform.os_release()
+            ctx.run(ctx.elevate(['bash', ROOT / 'scripts/install-wine11.sh', 'fedora-' + release.get('VERSION_ID', '')]))
+        else:
+            raise SetupError('缺少固定的 Wine 11.0，已停止。')
+        if not ctx.dry_run and not platform.wine_compatible(wine_version(ctx)):
+            raise SetupError('Wine 11.0 安装失败。')
+        return
+    if WINE_DIR == platform.PRIVATE_WINE:
+        if not platform.wine_compatible(version):
+            raise SetupError('配套 Wine 不是 11.0，请重新安装 uuway-wine11。')
+        ok('独立 Wine 11.0 运行时（不随系统 Wine 升级）')
+        return
+    try:
+        source_name, source_url = platform.winehq_source()
+    except ValueError as error:
+        raise SetupError(str(error)) from error
+    if platform.wine_compatible(version):
         info('WineHQ 已是 11.0。还差把它固定在 11.0 系列，免得 apt upgrade 悄悄升到不兼容的版本。')
         if ctx.confirm(f'现在用 sudo 写入 {WINE_PIN}？'):
             ctx.run(wine_pin_command(ctx))
@@ -331,22 +449,26 @@ def wine_run(ctx):
     if not ctx.confirm('现在用 sudo 添加 WineHQ 软件源并安装 winehq-stable 11.0？'):
         raise SetupError('缺少 WineHQ stable 11.0，已停止。')
     sudo = ['sudo']
-    ctx.run(sudo + ['dpkg', '--add-architecture', 'i386'])
+    release = platform.os_release()
+    series = '=11.0.*'
+    wine_packages = ['winehq-stable' + series, 'wine-stable' + series]
+    if release.get('VERSION_ID') != '26.04':
+        ctx.run(sudo + ['dpkg', '--add-architecture', 'i386'])
+        wine_packages += ['wine-stable-amd64' + series, 'wine-stable-i386:i386' + series]
     if not list(Path('/etc/apt/sources.list.d').glob('winehq*')):
         ctx.run(sudo + ['install', '-d', '-m', '0755', '/etc/apt/keyrings'])
-        ctx.run(sudo + ['curl', '-fsSLo', '/etc/apt/keyrings/winehq-archive.key',
+        ctx.run(sudo + ['curl', '-fsSLo', '/etc/apt/keyrings/winehq-archive.asc',
                         'https://dl.winehq.org/wine-builds/winehq.key'])
-        ctx.run(sudo + ['curl', '-fsSLo', '/etc/apt/sources.list.d/winehq-noble.sources',
-                        'https://dl.winehq.org/wine-builds/ubuntu/dists/noble/winehq-noble.sources'])
+        source_path = '/etc/apt/sources.list.d/' + source_name
+        ctx.run(sudo + ['curl', '-fsSLo', source_path, source_url])
+        ctx.run(sudo + ['sed', '-i', 's@winehq-archive.key@winehq-archive.asc@',
+                        source_path])
     else:
         info('已有 WineHQ 软件源配置，保持不变。')
     ctx.run(wine_pin_command(ctx))
     ctx.run(sudo + ['apt-get', 'update'])
-    series = '=11.0.*'
-    ctx.run(sudo + ['apt-get', 'install', '-y', '--install-recommends',
-                    'winehq-stable' + series, 'wine-stable' + series, 'wine-stable-amd64' + series,
-                    'wine-stable-i386:i386' + series])
-    if not ctx.dry_run and not (wine_version(ctx) or '').startswith(WINE_SERIES):
+    ctx.run(sudo + ['apt-get', 'install', '-y', '--install-recommends'] + wine_packages)
+    if not ctx.dry_run and not platform.wine_compatible(wine_version(ctx)):
         raise SetupError(f'装好的 WineHQ 不是 11.0 版（{wine_version(ctx) or "未找到"}）。')
 
 
@@ -401,7 +523,7 @@ def powershell_native(ctx):
 def find_installer(ctx):
     if getattr(ctx.args, 'installer', None):
         return Path(ctx.args.installer).expanduser()
-    names = ('UURemote*.exe', '*UU*emote*.exe')
+    names = ('UURemote*.exe', '*UU*emote*.exe', 'uuyc_*.exe')
     for directory in (ctx.home / 'Downloads', ctx.home / '下载'):
         for pattern in names:
             for candidate in sorted(directory.glob(pattern)):
@@ -414,6 +536,41 @@ def prefix_done(ctx):
         and not getattr(ctx.args, 'login', False)
 
 
+def open_uu(ctx):
+    """Open the login UI with the service bootstrap recent UU versions need."""
+    wine = WINE_DIR / 'wine'
+    executable = r'C:\Program Files\Netease\GameViewer\GameViewer.exe'
+    env = ctx.wine_env()
+    argv = [str(wine), executable]
+    if backend_for_context(ctx) == 'amd':
+        if unit_active(ctx, 'uu-native-bridge'):
+            raise SetupError('UU 后台运行在独立显示中，无法在桌面打开它的窗口。需要重新登录时请运行 uuway setup --login。')
+        stage = ctx.state_dir / 'login-support'
+        if not ctx.dry_run:
+            stage.mkdir(parents=True, exist_ok=True, mode=0o700)
+            for source, target in [('uu-native-bootstrap.exe', 'bootstrap.exe'),
+                                   ('uu-native-winlogon.exe', 'winlogon.exe')]:
+                shutil.copy2((backend_root('amd') or ROOT / 'build') / 'native-presenter' / source,
+                             stage / target)
+        argv = [str(wine), str(stage / 'bootstrap.exe'), '--login', executable,
+                'UURB-NATIVE-LOGIN-AMD']
+        env['UURB_NATIVE_BOOTSTRAP'] = '1'
+    if ctx.dry_run:
+        ctx.run(argv, env=env)
+        return
+    ctx.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (ctx.state_dir / 'login.log').open('a') as log:
+        return subprocess.Popen(argv, env=env, stdout=log, stderr=log,
+                                start_new_session=True)
+
+
+def command_open(args):
+    ctx = Context(args)
+    if not ctx.server_exe.is_file():
+        raise SetupError('UU 尚未安装，请先运行 uuway-amd setup。')
+    open_uu(ctx)
+
+
 def prefix_run(ctx):
     if unit_active(ctx, 'uu-native-bridge'):
         info('先停止正在运行的 UUWay 服务（之后会重新启动）。')
@@ -424,10 +581,15 @@ def prefix_run(ctx):
         ok(f'UU 已安装在 {ctx.prefix}')
     else:
         installer = find_installer(ctx)
-        if installer is None and not ctx.dry_run:
-            info('请先从 UU 远程官网下载 Windows 版安装包（UUWay 不分发它）。')
-            installer = Path(input('   安装包路径：').strip().replace('~', str(ctx.home), 1)).expanduser()
-        installer = installer or ctx.home / 'Downloads/UURemote_Setup.exe'
+        if installer is None:
+            installer = ctx.state_dir / 'downloads/UURemote_Setup.exe'
+            info('从 UU 官方下载 Windows 安装包：' + uuway_installer.INSTALLER_URL)
+            if not ctx.dry_run:
+                try:
+                    result = uuway_installer.download(installer)
+                except uuway_installer.DownloadError as error:
+                    raise SetupError(str(error)) from error
+                ok(f'下载完成（{result["bytes"] // (1 << 20)} MiB，SHA256 {result["sha256"]}）')
         if not ctx.dry_run and not installer.is_file():
             raise SetupError(f'找不到安装包：{installer}')
         ok(f'安装包：{installer}')
@@ -438,7 +600,8 @@ def prefix_run(ctx):
         if not ctx.dry_run:
             ctx.prefix.chmod(0o700)  # the service refuses a prefix other users can enter
         ctx.run([wine, installer, '/S'], env=ctx.wine_env())
-        # UU installs an auto-start service; stop this owned prefix before waiting.
+        # Recent installers leave GameViewerService running after /S exits.
+        # Stop only this owned prefix, then open the interactive login below.
         ctx.run([wineserver, '-k'], env=ctx.wine_env(), check=False)
         ctx.run([wineserver, '-w'], env=ctx.wine_env())
         if not ctx.dry_run and not ctx.server_exe.is_file():
@@ -446,28 +609,15 @@ def prefix_run(ctx):
         ok('UU 已安装')
         ctx.args.login = True
     if getattr(ctx.args, 'login', False) or not signed_in(ctx):
-        if plasma_wayland():
-            info('接下来会打开 UU 窗口；请登录，向导检测到登录成功后会自动继续。')
-            ctx.run([wineserver, '-k'], env=ctx.wine_env(), check=False)
-            ctx.run([wineserver, '-w'], env=ctx.wine_env())
-            bundle = package_bundle(ctx)
-            ctx.run([PYTHON, ROOT / 'scripts/uu-native-login.py', '--prefix', ctx.prefix,
-                     '--bundle', bundle, '--state-parent', ctx.state_dir,
-                     *(['--wait-for-user'] if signed_in(ctx) else [])])
-        else:
-            info('接下来会打开 UU 窗口：请登录你的 UU 账号，登录成功后从托盘图标完全退出 UU。')
-            if not ctx.dry_run:
-                subprocess.Popen([str(wine), r'C:\Program Files\Netease\GameViewer\GameViewer.exe'],
-                                 env=ctx.wine_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 start_new_session=True)
-            ctx.wait_for_user('在 UU 里登录并完全退出')
+        info('接下来会打开 UU 窗口：请登录你的 UU 账号，登录成功后从托盘图标完全退出 UU。')
+        open_uu(ctx)
+        ctx.wait_for_user('在 UU 里登录并完全退出')
         if not ctx.dry_run and not signed_in(ctx):
             warn('没有检测到登录信息；如果连接不上，请运行 uuway setup --login 重新登录。')
         ctx.run([wineserver, '-k'], env=ctx.wine_env(), check=False)
     # UU's terminal starts PowerShell; Wine must load UUWay's stand-in, not its placeholder.
     ctx.run([wine, 'reg', 'add', r'HKCU\Software\Wine\DllOverrides', '/v', 'powershell.exe',
              '/t', 'REG_SZ', '/d', 'native', '/f'], env=ctx.wine_env())
-    # Even a registry command starts UU's auto-start service in this prefix.
     ctx.run([wineserver, '-k'], env=ctx.wine_env(), check=False)
     ctx.run([wineserver, '-w'], env=ctx.wine_env())
 
@@ -494,6 +644,10 @@ def helpers_done(ctx):
 
 
 def helpers_run(ctx):
+    # UU's updater can leave bin/ dangling; writing the helpers beside it would
+    # otherwise fail with FileExistsError before the runtime ever starts.
+    ensure_program_entrypoint(ctx.app_dir, log=lambda name, **kw: ok(
+        '已修复 UU 的程序目录：' + str(kw.get('target', ''))))
     """Copy the helpers into <prefix>/compat and move along what depended on the old ones.
 
     The service enables the terminal only while bin/powershell.exe is byte-identical to
@@ -563,6 +717,8 @@ def fcitx_run(ctx):
 # --------------------------------------------------------------------- step: portal
 
 def portal_done(ctx):
+    if backend_name() == 'hyprland':
+        return (ctx.state_dir / 'hyprland-portal-check.json').is_file() and not getattr(ctx.args, 'regrant_screen', False)
     try:
         has_token = ctx.restore_state.stat().st_size > 0
     except OSError:
@@ -573,11 +729,21 @@ def portal_done(ctx):
 def portal_run(ctx):
     if not ctx.dry_run:
         ctx.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if backend_name() == 'hyprland':
+        info('请选择并允许共享当前屏幕；Hyprland 连接时可能需要再次在本机确认。')
+        state = HyprlandDisplay().current()
+        mode = state['modes'][0]
+        ctx.run([PYTHON, ROOT / 'scripts/probe-wayland-portal.py', '--capture-check',
+                 '--expected-size', str(mode['width']), str(mode['height'])])
+        if not ctx.dry_run:
+            write_atomic(ctx.state_dir / 'hyprland-portal-check.json', b'{"version":1,"checked":true}', 0o600)
+        return
     backup = None
     if getattr(ctx.args, 'regrant_screen', False) and ctx.restore_state.exists() and not ctx.dry_run:
         backup = ctx.restore_state.with_name(ctx.restore_state.name + f'.before-{int(time.time())}')
         ctx.restore_state.rename(backup)
-    info('接下来会弹出屏幕共享对话框：请选择要串流给手机的显示器，并勾选「记住」。')
+    info('接下来会检查屏幕共享：请选择一块显示器，并勾选「记住」。')
+    info('运行后，UU 可切换本次 GNOME 会话的所有活动显示器，包括之后创建的超级屏。')
     try:
         ctx.run([PYTHON, ROOT / 'scripts/probe-wayland-portal.py', '--capture-check',
                  '--restore-state', ctx.restore_state])
@@ -596,8 +762,9 @@ def package_bundle(ctx):
     if not ctx.dry_run:
         ctx.releases.parent.mkdir(parents=True, exist_ok=True)
         ctx.releases.mkdir(mode=0o700, exist_ok=True)
+    backend = backend_for_context(ctx)
     result = ctx.run([PYTHON, ROOT / 'scripts/package-uu-native-runtime.py', 'package', '--with-input',
-                      ctx.releases], capture=True)
+                      '--backend', backend, ctx.releases], capture=True)
     if ctx.dry_run:
         return ctx.releases / '<sha256>'
     try:
@@ -610,7 +777,7 @@ def package_bundle(ctx):
 
 
 def runtime_units_current(ctx):
-    for name in desktop_services():
+    for name in SERVICES:
         try:
             text = (ctx.unit_dir / (name + '.service')).read_text()
         except OSError:
@@ -633,7 +800,7 @@ def runtime_done(ctx):
 
 BACKUP_CONFIG = ('native-runtime.json', 'text-backend.json', 'input-settings.json')
 RESTORE_NOTE = """To go back to the previous installation, from this directory:
-  cp -a home/. ~/
+  cp -a --remove-destination --no-preserve=mode home/. ~/
   systemctl --user daemon-reload && systemctl --user restart uu-native-bridge
 Files are stored under home/ with the path they have relative to your home directory.
 The old runtime directories are never deleted by uuway.
@@ -685,24 +852,32 @@ def ensure_backup(ctx):
 
 def runtime_run(ctx):
     ensure_backup(ctx)
+    previous = read_json(ctx.runtime_config) or {}
+    if not getattr(ctx, 'backend', None):
+        ctx.backend = backend_for_context(ctx)
+    bundle = package_bundle(ctx)
+    new_manifest = read_json(bundle / 'manifest.json') or {}
+    if (new_manifest.get('contract', {}).get('virtual_display_emulation') is True and
+            str(bundle) != previous.get('bundle')):
+        # Reload the independent daemon on every runtime upgrade, including
+        # fixes within the same virtual-display ABI. Text keeps running.
+        ctx.restart_display = True
     if unit_active(ctx, 'uu-native-bridge'):
         info('先停止 UUWay 桥接服务，写好配置后再启动。')
         ctx.run(['systemctl', '--user', 'stop', 'uu-native-bridge.service'])
-    bundle = package_bundle(ctx)
     ok(f'运行时：{bundle}')
     command = [PYTHON, ROOT / 'scripts/install-uu-native-service.py', '--bundle', bundle,
                '--prefix', ctx.prefix, '--restore-state', ctx.restore_state,
-               '--state-parent', ctx.state_dir, '--text-socket', ctx.state_dir / 'text.sock']
+               '--state-parent', ctx.state_dir, '--text-socket', ctx.state_dir / 'text.sock',
+               '--backend', ctx.backend]
     if not ctx.runtime_config.exists():
         # A re-run must keep what the console saved, so these only go in on a fresh install.
-        command += ['--cursor-mode', 'metadata']
+        command += ['--cursor-mode', 'embedded' if backend_name() == 'hyprland' else 'metadata']
         if not plasma_wayland():
+            # Recreating an exclusive layout is a Mutter feature; Plasma keeps
+            # the display guardian without taking the session over.
             command += ['--preserve-display-session']
-    if plasma_wayland():
-        command += ['--kde-readonly', '--no-preserve-display-session']
     ctx.run(command)
-    if plasma_wayland() and (ctx.unit_dir / 'uu-native-display.service').is_file():
-        ctx.run(['systemctl', '--user', 'disable', '--now', 'uu-native-display.service'])
     # Wine's Linux path view is applied while the bridge is stopped, and the short-lived
     # wineserver the registry update starts is reaped before the bridge's Wine starts.
     ctx.run([PYTHON, ROOT / 'scripts/configure-uu-wine-mappings.py', '--prefix', ctx.prefix,
@@ -713,7 +888,8 @@ def runtime_run(ctx):
     backend_file = ctx.config_dir / 'text-backend.json'
     if not backend_file.exists():
         pgrep = ctx.probe(['pgrep', '-u', str(os.getuid()), '-x', 'fcitx5'])
-        backend = 'fcitx' if pgrep.returncode == 0 and fcitx_conf_path(ctx).is_file() else 'portal'
+        backend = 'fcitx' if (backend_name() == 'hyprland' or
+                              (pgrep.returncode == 0 and fcitx_conf_path(ctx).is_file())) else 'portal'
         if ctx.dry_run:
             info(f'（演练）会写入 {backend_file}：{backend}')
         else:
@@ -726,13 +902,14 @@ def runtime_run(ctx):
 # --------------------------------------------------------------------- step: start
 
 def start_done(ctx):
-    return not ctx.restart_bridge and all(unit_active(ctx, name) for name in desktop_services())
+    return (not ctx.restart_bridge and not ctx.restart_display and
+            not getattr(ctx.args, 'restart_display', False) and
+            not getattr(ctx.args, 'restart_services', False) and
+            all(unit_active(ctx, name) for name in SERVICES))
 
 
 def restart_services_confirmed(ctx):
     """Restarting the text service can take a long-running GNOME Shell down with it; say so before doing it."""
-    if plasma_wayland():
-        return ctx.confirm('重启文字服务会中断输入法和剪贴板会话，继续吗？')
     timed = timed_state(ctx)
     safe = bool(timed and timed[0])
     warn('重启文字服务时，它会向 GNOME 无障碍总线重新注册监听；桌面运行很久之后，这可能让 GNOME Shell 崩溃（1.1.0 实测发生过一次），'
@@ -743,25 +920,44 @@ def restart_services_confirmed(ctx):
 
 
 def start_run(ctx):
-    ctx.run(['systemctl', '--user', 'enable', '--now', *(name + '.service' for name in desktop_services())])
+    if backend_name() == 'hyprland':
+        variables = [name for name in ('DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'XDG_CURRENT_DESKTOP',
+                     'XDG_SESSION_TYPE', 'HYPRLAND_INSTANCE_SIGNATURE') if name in os.environ]
+        ctx.run(['systemctl', '--user', 'import-environment', *variables])
+    ctx.restart_bridge |= bool(getattr(ctx.args, 'restart_services', False))
+    restart_display = ctx.restart_display or getattr(ctx.args, 'restart_display', False)
+    if restart_display:
+        if unit_active(ctx, 'uu-native-bridge'):
+            ctx.run(['systemctl', '--user', 'stop', 'uu-native-bridge.service'])
+        info('加载多屏与超级屏显示服务；现有超级屏会移除。')
+        ctx.run(['systemctl', '--user', 'restart', 'uu-native-display.service'])
+        ctx.restart_bridge = True
+    # Enabling with --now would boot UU here, then immediately kill it in
+    # the restart below. Its Windows services can still be initializing.
+    ctx.run(['systemctl', '--user', 'enable', *(name + '.service' for name in SERVICES)])
     if ctx.restart_bridge:
         if getattr(ctx.args, 'restart_services', False) and restart_services_confirmed(ctx):
-            ctx.run(['systemctl', '--user', 'restart', *(name + '.service' for name in desktop_services() if name != 'uu-native-bridge')])
+            ctx.run(['systemctl', '--user', 'restart', 'uu-native-display.service', 'uu-native-text.service'])
         elif not ctx.dry_run:
-            info(('文字服务' if plasma_wayland() else '文字与显示服务') +
-                 '保持运行，不会被隐式重启（会丢失剪贴板所有权）；空闲时可用 uuway refresh --restart-services 重启。')
+            info('文字服务保持运行，保留剪贴板所有权；'
+                 '空闲时可用 uuway refresh --restart-services 一并重启。')
         ctx.run(['systemctl', '--user', 'restart', 'uu-native-bridge.service'])
+    else:
+        ctx.run(['systemctl', '--user', 'start', *(name + '.service' for name in SERVICES)])
     if not ctx.dry_run:
         time.sleep(5)
         if not unit_active(ctx, 'uu-native-bridge'):
             raise SetupError('uu-native-bridge 没有启动，请查看：journalctl --user -u uu-native-bridge -e')
     ctx.restart_bridge = False
+    ctx.restart_display = False
     ok('服务已启动')
 
 
 # --------------------------------------------------------------------- step: text consent
 
 def consent_done(ctx):
+    if backend_name() == 'hyprland':
+        return True  # XDPH has no RemoteDesktop clipboard backend; text uses Fcitx5.
     try:
         return ctx.text_token.stat().st_size > 0
     except OSError:
@@ -769,6 +965,9 @@ def consent_done(ctx):
 
 
 def consent_run(ctx):
+    if backend_name() == 'hyprland':
+        info('Hyprland 手机文字输入使用 Fcitx5，请确保输入法已运行并加载 UUWay 插件。')
+        return
     info('文字服务还会再弹出一个授权对话框（远程输入与剪贴板），请点「允许」；约 2 分钟内有效。')
     if ctx.dry_run:
         return
@@ -783,22 +982,53 @@ def consent_run(ctx):
 
 # --------------------------------------------------------------------- step: launchers
 
-def tray_template():
-    # Packaged installs use /usr/bin; source installs use the console installer
-    # to point their login entry at an immutable per-user release instead.
-    path = ROOT / 'assets/uuway-tray.desktop'
-    return DESKTOP_MARKER + '\n' + path.read_text() if path.is_file() else None
+def amd_launcher_text():
+    return (AMD_DESKTOP_MARKER + '[Desktop Entry]\nType=Application\nName=UU远程\n'
+            f'Exec=/bin/bash "{ROOT / "scripts/uuway-amd.sh"}" open\n'
+            'Icon=024B_GameViewer.0\nStartupWMClass=gameviewer.exe\nTerminal=false\n')
+
+
+def amd_launcher_targets(ctx):
+    yield ctx.home / '.local/share/applications/uuway-amd.desktop'
+    for path in (ctx.home / 'Desktop/UU远程.desktop',
+                 ctx.home / '.local/share/applications/wine/Programs/UU远程.desktop'):
+        if not path.is_file() or path.is_symlink():
+            continue
+        text = path.read_text()
+        if text.startswith(AMD_DESKTOP_MARKER) or (
+                'StartupWMClass=gameviewer.exe\n' in text and
+                f'Path={ctx.app_dir}\n' in text):
+            yield path
+
+
+def remove_amd_launchers(ctx):
+    # Also works when uninstall is invoked through the installed NVIDIA CLI.
+    # Only restore/remove our marked regular files; never follow a backup link.
+    paths = (ctx.home / '.local/share/applications/uuway-amd.desktop',
+             ctx.home / 'Desktop/UU远程.desktop',
+             ctx.home / '.local/share/applications/wine/Programs/UU远程.desktop')
+    for path in paths:
+        try:
+            if path.is_symlink() or not path.is_file() or not path.read_text().startswith(AMD_DESKTOP_MARKER):
+                continue
+            backup = path.with_suffix('.desktop.before-amd')
+            if backup.is_symlink() or (backup.exists() and not backup.is_file()):
+                warn(f'备份不是普通文件，保留入口：{path}')
+                continue
+            info(f'恢复快捷方式 {path}' if backup.is_file() else f'删除 {path}')
+            if not ctx.dry_run:
+                if backup.is_file():
+                    os.replace(backup, path)
+                else:
+                    path.unlink()
+        except OSError as error:
+            warn(f'{path}：{error}')
 
 
 def launchers_done(ctx):
-    tray = tray_template()
-    if tray is not None:
-        entry = ctx.home / '.config/autostart/uuway-tray.desktop'
-        try:
-            if entry.is_symlink() or entry.read_text() != tray:
-                return False
-        except OSError:
-            return False
+    if backend_for_context(ctx) == 'amd':
+        return all(path.is_file() and path.read_text() == amd_launcher_text()
+                   for path in amd_launcher_targets(ctx))
     desktop = ctx.home / '.local/share/applications/uuway.desktop'
     try:
         return not desktop.read_text().startswith(DESKTOP_MARKER)
@@ -807,13 +1037,16 @@ def launchers_done(ctx):
 
 
 def launchers_run(ctx):
-    tray = tray_template()
-    if tray is not None:
-        entry = ctx.home / '.config/autostart/uuway-tray.desktop'
-        if entry.is_symlink() or (entry.exists() and not entry.read_text().startswith(DESKTOP_MARKER)):
-            raise SetupError('登录托盘入口不属于 UUWay，已保留：' + str(entry))
-        if not ctx.dry_run:
-            write_atomic(entry, tray.encode(), 0o644)
+    if backend_for_context(ctx) == 'amd':
+        for path in amd_launcher_targets(ctx):
+            if not ctx.dry_run:
+                if path.is_file() and not path.read_text().startswith(AMD_DESKTOP_MARKER):
+                    backup = path.with_suffix('.desktop.before-amd')
+                    if not backup.exists():
+                        shutil.copy2(path, backup)
+                write_atomic(path, amd_launcher_text().encode(), 0o755)
+        ok('UU 桌面与菜单入口已配置为 AMD 版启动器')
+        return
     desktop = ctx.home / '.local/share/applications/uuway.desktop'
     with contextlib.suppress(OSError):
         if desktop.read_text().startswith(DESKTOP_MARKER):
@@ -1117,11 +1350,8 @@ def command_setup(args):
     check_environment(ctx)
     with setup_lock(ctx):
         run_steps(ctx, only, parse_steps(args.force))
-    if ctx.dry_run:
-        print('\n演练完成；没有安装软件或更改系统。')
-    else:
-        print('\n' + _paint('1;32', '🎉 完成！') + ' 打开手机上的 UU 远程，设备列表里会出现这台电脑。'
-              '\n   设置请打开应用菜单里的「UUWay 控制台」；排错用：uuway doctor')
+    print('\n' + _paint('1;32', '🎉 完成！') + ' 打开手机上的 UU 远程，设备列表里会出现这台电脑。'
+          '\n   设置请打开应用菜单里的「UUWay 控制台」；排错用：uuway doctor')
     return 0
 
 
@@ -1134,11 +1364,34 @@ def command_refresh(args):
     if unit_active(ctx, 'uu-native-bridge') and not ctx.confirm('刷新会重启桥接服务，正在进行的远程会话会断开。继续吗？'):
         return 1
     with setup_lock(ctx):
-        run_steps(ctx, set(REFRESH_STEPS), set())
+        steps = set(REFRESH_STEPS)
+        if ROOT.resolve() == DEB_ROOT:
+            # Remove a source install's immutable per-user menu entry, which
+            # otherwise shadows the console delivered by each package update.
+            steps.add('launchers')
+        run_steps(ctx, steps, set())
     return 0
 
 
 # --------------------------------------------------------------------- doctor
+
+def vendor_update_notices(ctx):
+    directory = ctx.state_dir / 'vendor-update'
+    state = read_json(directory / 'state.json')
+    if not isinstance(state, dict) or state.get('schema') != 1 or state.get('prefix') != str(ctx.prefix.resolve()):
+        return []
+    known = state.get('known')
+    known = known if isinstance(known, dict) else {}
+    archive = known.get('archive', '')
+    if (directory.is_symlink() or not isinstance(archive, str) or not re.fullmatch(r'snapshot-[0-9a-f]{32}\.zip', archive)
+            or (directory / archive).is_symlink() or not (directory / archive).is_file()):
+        return [('warn', 'UU 升级恢复点不可用', '检查磁盘空间和 vendor-update 日志，暂时不要在 UU 内升级。')]
+    if state.get('pending'):
+        return [('warn', 'UU 新版本尚未完成验证', '保留旧程序恢复点；需要适配钩子正常、稳定运行及当前 UU 进程的采集帧确认。')]
+    if state.get('outcome') == 'rolled_back':
+        return [('warn', '上次 UU 升级已自动回退', '已恢复之前的程序；详情：journalctl --user -u uu-native-bridge。')]
+    return [('ok', 'UU 升级恢复点', '已保留本地程序快照；回退保留账号、下载和用户配置。')]
+
 
 def command_doctor(args):
     ctx = Context(args)
@@ -1149,62 +1402,43 @@ def command_doctor(args):
 
     session = os.environ.get('XDG_SESSION_TYPE', '')
     desktop = os.environ.get('XDG_CURRENT_DESKTOP', '')
-    check('ok' if session == 'wayland' and ('GNOME' in desktop or plasma_wayland()) else 'fail', 'Wayland 桌面会话',
+    check('ok' if session == 'wayland' and ('GNOME' in desktop or backend_name() == 'hyprland') else 'fail',
+          'Hyprland Wayland 会话' if backend_name() == 'hyprland' else 'GNOME Wayland 会话',
           f'{session or "?"} / {desktop or "?"}')
-    if plasma_wayland():
-        topology = ctx.probe(['kscreen-doctor', '-j'])
-        try:
-            from desktop_backend import plasma_topology
-            plasma_topology(json.loads(topology.stdout))
-            check('ok', 'KDE 单显示器拓扑（远程修改显示模式不可用）')
-        except (ValueError, TypeError, RuntimeError):
-            check('fail', 'KDE 单显示器拓扑', 'kscreen-doctor -j 不可用或当前显示器布局不受支持')
-    gpus = ctx.probe(['nvidia-smi', '-L'])
-    check('ok' if gpus.returncode == 0 else 'fail', 'NVIDIA 驱动',
-          gpus.stdout.splitlines()[0] if gpus.returncode == 0 else '没有找到可用的 NVIDIA 驱动')
-    for library in ('libcuda.so.1', 'libnvidia-encode.so.1'):
-        try:
-            ctypes.CDLL(library)
-            check('ok', library)
-        except OSError:
-            check('fail', library, '驱动没有提供它（NVENC 需要）')
-    with contextlib.suppress(ImportError):
-        import native_runtime_state
-        mismatch = native_runtime_state.nvidia_driver_mismatch()
-        if mismatch:
-            check('fail', 'NVIDIA 内核模块与用户态库版本不一致',
-                  f'{mismatch["kernel_module"]} ≠ {mismatch["userspace"]}，请重启')
-    version = wine_version(ctx)
-    if plasma_wayland() and not version:
-        system_wine = ctx.probe(['/usr/bin/wine', '--version'])
-        detail = (f'/usr/bin/wine 为 {system_wine.stdout.strip()}，'
-                  if system_wine.returncode == 0 and system_wine.stdout.strip() else '')
-        detail += f'需要 {WINE_DIR / "wine"} 11.0；不能直接替换为系统 Wine'
+    try:
+        backend = select_backend(ctx)
+    except SetupError as error:
+        backend = configured_backend(ctx) or ('amd' if amd_backend_enabled() else 'nvidia')
+        check('fail', 'GPU 后端自动选择', str(error))
     else:
-        detail = version or f'没有找到 {WINE_DIR / "wine"}（运行 uuway setup）'
-    check('ok' if version and version.startswith(WINE_SERIES) else 'fail', 'WineHQ stable 11.0',
-          detail)
-    if plasma_wayland():
-        header = CUDA_HEADER
-        system_header = Path('/opt/cuda/include/cuda.h')
-        cuda = ctx.probe(['/opt/cuda/bin/nvcc', '--version'])
-        installed = re.search(r'release ([\d.]+)', cuda.stdout) if cuda.returncode == 0 else None
-        header_version = cuda_header_version(header)
-        supported_header = header_version in (12010, 13030)
-        if supported_header:
-            detail = f'{header} (CUDA {header_version // 1000}.{header_version % 1000 // 10})'
-        elif header_version is not None:
-            detail = f'{header} 是 CUDA {header_version // 1000}.{header_version % 1000 // 10}；未验证此版头文件'
-        else:
-            detail = ((f'{system_header} (CUDA {installed.group(1) if installed else "版本未知"}) 已安装；'
-                       if system_header.is_file() else '') + f'缺少 CUDA 开发头文件：{header}')
-        prebuilt = (ROOT / 'build/native-presenter/uu-pipewire-native-probe').is_file()
-        if prebuilt and not supported_header:
-            detail += '；已有运行时，重新编译前需验证 CUDA 版本'
-        check('ok' if supported_header else 'warn' if prebuilt else 'fail',
-              'CUDA 构建头文件', detail)
-    if version and version.startswith(WINE_SERIES) and not plasma_wayland():
-        check('ok' if WINE_PIN.is_file() else 'warn', 'WineHQ 已固定在 11.0 系列',
+        check('ok', 'GPU 后端自动选择', f'已选择 {backend}（NVIDIA 优先，AMD VA-API 作为后备）')
+    if backend == 'amd':
+        result = amd_backend_probe(ctx)
+        check('ok' if result.returncode == 0 else 'fail', 'AMD VA-API 硬件编码',
+              'H.264/HEVC 编码验证通过；内存中转模式' if result.returncode == 0 else result.stderr[-500:])
+    else:
+        gpus = ctx.probe(['nvidia-smi', '-L'])
+        check('ok' if gpus.returncode == 0 else 'fail', 'NVIDIA 驱动',
+              gpus.stdout.splitlines()[0] if gpus.returncode == 0 else '没有找到可用的 NVIDIA 驱动')
+        for library in ('libcuda.so.1', 'libnvidia-encode.so.1'):
+            try:
+                ctypes.CDLL(library)
+                check('ok', library)
+            except OSError:
+                check('fail', library, '驱动没有提供它（NVENC 需要）')
+        with contextlib.suppress(ImportError):
+            import native_runtime_state
+            mismatch = native_runtime_state.nvidia_driver_mismatch()
+            if mismatch:
+                check('fail', 'NVIDIA 内核模块与用户态库版本不一致',
+                      f'{mismatch["kernel_module"]} ≠ {mismatch["userspace"]}，请重启')
+    version = wine_version(ctx)
+    check('ok' if platform.wine_compatible(version) else 'fail', 'Wine 11.0',
+          version or f'没有找到 {WINE_DIR / "wine"}（运行 uuway setup）')
+    if platform.wine_compatible(version):
+        pinned = platform.private_wine() or WINE_DIR == platform.PRIVATE_WINE or WINE_PIN.is_file()
+        check('ok' if pinned else 'warn', 'Wine 已固定在 11.0 系列',
+              str(WINE_DIR) if platform.private_wine() or WINE_DIR == platform.PRIVATE_WINE else
               str(WINE_PIN) if WINE_PIN.is_file() else '升级 WineHQ 可能让 UUWay 无法采集画面；运行 uuway setup --only wine')
     check('ok' if uinput_usable() else 'fail', '/dev/uinput 可写', '' if uinput_usable()
           else '运行 uuway setup --only udev；装好规则后可能需要重新登录')
@@ -1226,10 +1460,12 @@ def command_doctor(args):
         bundle = Path(config.get('bundle', ''))
         check('ok' if bundle.is_dir() else 'fail', '运行时目录存在', str(bundle))
         check('ok' if runtime_units_current(ctx) else 'warn', '服务单元由 UUWay 管理且指向当前安装')
-    for name in desktop_services():
+    for name in SERVICES:
         check('ok' if unit_active(ctx, name) else 'fail', f'{name} 运行中')
         for dropin in sorted((ctx.unit_dir / (name + '.service.d')).glob('*.conf')):
             check('warn', f'{name} 有 drop-in 覆盖', str(dropin))
+    for level, name, detail in vendor_update_notices(ctx):
+        check(level, name, detail)
     login = autologin_state(ctx)
     if login:
         path, enabled, user = login
@@ -1272,13 +1508,29 @@ def deb_version(ctx):
     """The installed package's version, or None when this is not a package install."""
     if ROOT.resolve() != DEB_ROOT:
         return None
-    result = ctx.probe(['dpkg-query', '-W', '-f=${Version}', 'uuway'])
-    return result.stdout.strip() or None if result.returncode == 0 else None
+    if not platform.ota_supported(ROOT):
+        return None
+    target = update_target()
+    return update_checks.parse_installed(ctx.probe(update_checks.installed_command(target)), target)
+
+
+def update_target():
+    target = platform.package_info(ROOT).get('target', update_checks.DEFAULT_TARGET)
+    if target not in update_checks.TARGETS:
+        raise SetupError('当前安装包没有可用的更新目标，请通过系统包管理器更新。')
+    return target
 
 
 def is_newer(ctx, new, old):
+    if platform.package_info(ROOT) and not platform.ota_supported(ROOT):
+        match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(.*)', old)
+        if not match or not re.fullmatch(r'\d+\.\d+\.\d+', new):
+            return False
+        current = tuple(int(value) for value in match.groups()[:3])
+        candidate = tuple(int(value) for value in new.split('.'))
+        return candidate > current or (candidate == current and match.group(4).startswith('~'))
     try:
-        return update_checks.version_is_newer(new, old, run=lambda argv, **kwargs: ctx.probe(argv))
+        return update_checks.version_is_newer(new, old, run=lambda argv, **kwargs: ctx.probe(argv), target=update_target())
     except update_checks.VerifyError as error:
         raise SetupError(str(error))
 
@@ -1305,6 +1557,8 @@ def latest_known(ctx):
     if not ctx.dry_run:
         record = dict(schema=1, checked_at=int(time.time()), tag=latest.tag, version=latest.version,
                       published=latest.published, etag=latest.etag)
+        # An update check can run before setup; the runtime requires a private state directory.
+        ctx.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_atomic(ctx.state_dir / 'update.json', json.dumps(record).encode(), 0o600)
     return latest
 
@@ -1318,8 +1572,15 @@ def update_busy(ctx):
 
 
 def update_check(ctx, args):
-    installed = deb_version(ctx)
+    installed = platform.package_info(ROOT).get('version') or deb_version(ctx)
     latest = latest_known(ctx)
+    if getattr(args, 'json', False):
+        print(json.dumps(dict(installed=installed, latest=latest.version, tag=latest.tag, url=latest.url,
+                              published=latest.published, checked_at=int(time.time()),
+                              available=bool(installed and is_newer(ctx, latest.version, installed)),
+                              installable=bool(installed and not installed.startswith('0.0.0~')
+                                               and platform.ota_supported(ROOT)))))
+        return 0
     if installed is None:
         info(f'最新正式版：{latest.version}（{latest.url}）')
         warn('这不是用安装包装的 UUWay（源码目录或开发构建），没法比较版本，也不能用 uuway update 安装。')
@@ -1327,7 +1588,10 @@ def update_check(ctx, args):
     if is_newer(ctx, latest.version, installed):
         print(f'   {_paint("1;32", "有新版本")} {latest.version}（当前 {installed}，发布于 {latest.published[:10]}）')
         info(f'更新说明：{latest.url}')
-        info('安装：uuway update install（安装时远程连接会断开几分钟，会自动检查并在不正常时回滚）')
+        if platform.ota_supported(ROOT):
+            info('安装：uuway update install（安装时远程连接会断开几分钟，会自动检查并在不正常时回滚）')
+        else:
+            info('请下载当前发行版的原生包，通过系统包管理器更新。')
     else:
         ok(f'已是最新（{installed}）。')
     return 0
@@ -1369,6 +1633,18 @@ def result_succeeded(result):
 
 
 def update_status(ctx, args):
+    if getattr(args, 'json', False):
+        installed = deb_version(ctx)
+        result = read_json(UPDATE_STATE / 'last-result.json')
+        result = result if isinstance(result, dict) else None
+        target = result.get('rollback_to') if result else None
+        previous = target.get('deb') if isinstance(target, dict) else None
+        print(json.dumps(dict(installed=installed, installable=bool(installed and not installed.startswith('0.0.0~')),
+                              busy=update_busy(ctx), result=result, progress=read_progress(20),
+                              rollback_available=bool(installed and isinstance(previous, str) and
+                                                      Path(previous).is_absolute() and Path(previous).is_file())),
+                         ensure_ascii=False))
+        return 0
     if update_busy(ctx):
         warn('更新正在进行中，最近的进度：')
         for line in read_progress(12):
@@ -1383,12 +1659,17 @@ def update_status(ctx, args):
 
 def update_recovery_layer(ctx, args):
     """An update that crashes the desktop must not leave the machine at a login screen for good."""
-    timed = timed_state(ctx)
+    hyprland = backend_name() == 'hyprland'
+    timed = None if hyprland else timed_state(ctx)
     if timed and timed[0] and timed[1] == getpass.getuser():
         return
+    if getattr(args, 'allow_no_recovery', False):
+        return  # Explicit GUI/CLI consent; never enables autologin implicitly.
     warn('这台机器在桌面崩溃或注销后不会自动重新登录：万一更新让桌面崩溃，没有人在本机登录，UU 就一直离线。')
-    info('先开启：uuway autologin on')
+    info('请先配置会话自动恢复，或明确允许无自动登录保护的更新。' if hyprland else '先开启：uuway autologin on')
     if ctx.assume_yes or not sys.stdin.isatty():
+        if hyprland:
+            raise SetupError('请先配置 Hyprland 会话自动恢复，或明确使用 --allow-no-recovery 允许继续。')
         raise SetupError('没有开启“崩溃后自动重新登录”，--yes 或非交互运行不会替你冒这个险。'
                          '先运行 uuway autologin on，或在终端里交互运行并明确同意。')
     if not input('   仍然继续？[y/N] ').lower().startswith('y'):
@@ -1487,16 +1768,20 @@ def confirm_default_no(ctx, question):
 
 
 def update_install(ctx, args):
+    if not platform.ota_supported(ROOT):
+        raise SetupError('当前安装包未启用内置更新，请通过系统包管理器更新。')
+    target = update_target()
     installed = deb_version(ctx)
     if installed is None:
-        raise SetupError('uuway update install 只支持用安装包（.deb）装的 UUWay；源码目录请自己更新。')
+        raise SetupError('uuway update install 只支持用安装包装的 UUWay；源码目录请自己更新。')
     if installed.startswith('0.0.0~'):
         raise SetupError(f'这是开发构建（{installed}），不能用 OTA 更新。')
     if update_busy(ctx):
         raise SetupError('已经有一个更新在进行；运行 uuway update status 查看。')
-    audit = ctx.probe(['dpkg', '--audit'])
-    if audit.returncode != 0 or audit.stdout.strip():
-        raise SetupError('dpkg 处于未完成状态，先修好它：sudo dpkg --configure -a')
+    audit = ctx.probe(update_checks.audit_command(target))
+    if audit.returncode != 0 or (update_checks.TARGETS[target][0] == 'deb' and audit.stdout.strip()):
+        raise SetupError('dpkg 处于未完成状态，先修好它：sudo dpkg --configure -a' if update_checks.TARGETS[target][0] == 'deb'
+                         else '系统包管理器状态异常，请先修复后再更新。')
     source = getattr(args, 'source', None)
     if source:
         # A rehearsal: a release laid out by hand in a directory (the deb and its SHA256SUMS, see
@@ -1532,8 +1817,9 @@ def update_install(ctx, args):
             shutil.rmtree(ctx.state_dir / 'update', ignore_errors=True)
             uuway_update.download_release(
                 new_fetcher(), tag, stage,
-                before_deb=lambda staged: update_checks.check_checksums(staged, tag))
-        release = update_checks.check_release(stage, tag, installed, run=subprocess.run)
+                before_deb=lambda staged: update_checks.check_checksums(staged, tag, target=target), target=target)
+            uuway_update.download_previous(new_fetcher(), installed, stage, target=target)
+        release = update_checks.check_release(stage, tag, installed, run=subprocess.run, target=target)
     except (uuway_update.FetchError, update_checks.VerifyError) as error:
         raise SetupError(str(error))
     ok(f'已{"读取" if source else "下载"}并校验 {version}（哈希对得上）。')
@@ -1553,6 +1839,8 @@ def update_install(ctx, args):
 
 
 def update_rollback(ctx, args):
+    if not platform.ota_supported(ROOT):
+        raise SetupError('当前安装包未启用内置回滚，请通过系统包管理器降级。')
     result = read_json(UPDATE_STATE / 'last-result.json')
     target = result.get('rollback_to') if isinstance(result, dict) else None
     previous = Path(str(target.get('deb') or '/nonexistent')) if isinstance(target, dict) else None
@@ -1575,10 +1863,6 @@ def update_rollback(ctx, args):
 
 
 def command_update(args):
-    if Path('/var/lib/pacman/local').is_dir() and args.action in ('install', 'rollback'):
-        raise SetupError('Arch/Manjaro 请使用 pacman 或 AUR 助手更新和回滚，不能安装 .deb。')
-    if plasma_wayland() and args.action in ('install', 'rollback'):
-        raise SetupError('自动更新与回滚使用 apt/dpkg，仅支持 Ubuntu；Manjaro 请手动更新源码和运行时。')
     ctx = Context(args)
     refuse_root()
     handler = dict(check=update_check, install=update_install, status=update_status, rollback=update_rollback)
@@ -1618,7 +1902,6 @@ def command_uninstall(args):
     ctx.run(['systemctl', '--user', 'disable', '--now', *(name + '.service' for name in SERVICES)], check=False)
     removable = [ctx.unit_dir / (name + '.service') for name in SERVICES]
     removable += [(ctx.home / '.local/share/applications/uuway.desktop', DESKTOP_MARKER),
-                  (ctx.home / '.config/autostart/uuway-tray.desktop', DESKTOP_MARKER),
                   (fcitx_conf_path(ctx), FCITX_MARKER)]
     for entry in removable:
         path, marker = entry if isinstance(entry, tuple) else (entry, SERVICE_MARKER)
@@ -1631,6 +1914,7 @@ def command_uninstall(args):
                 warn(f'不是 UUWay 管理的文件，已保留：{path}')
         except OSError as error:
             warn(f'{path}：{error}')
+    remove_amd_launchers(ctx)
     ctx.run(['systemctl', '--user', 'daemon-reload'], check=False)
     if args.purge:
         for directory in (ctx.config_dir, ctx.state_dir, ctx.releases.parent):
@@ -1640,16 +1924,15 @@ def command_uninstall(args):
     if turned_on_autologin:
         print('\n开机自动登录是 UUWay 开启的，卸载没有改动它；它的记录已随 --purge 删除，要关闭请编辑 GDM 配置。'
               if args.purge else '\n开机自动登录是 UUWay 开启的，卸载没有改动它；要关闭：uuway autologin off')
-    remove_command = 'sudo pacman -R uuway-git' if Path('/var/lib/pacman/local').is_dir() else 'sudo apt remove uuway'
     print('\nWine prefix（含 UU 登录信息）没有动：' + str(ctx.prefix)
-          + '\n不再需要时可手动删除；要卸载程序本身：' + remove_command)
+          + '\n不再需要时可手动删除；要卸载程序本身：' + platform.uninstall_command())
     return 0
 
 
 def installed_version():
-    if Path('/var/lib/pacman/local').is_dir():
-        result = subprocess.run(['pacman', '-Q', 'uuway-git'], capture_output=True, text=True, check=False)
-        return result.stdout.split(maxsplit=1)[1].strip() if result.returncode == 0 else '源码目录'
+    info = platform.package_info(ROOT)
+    if isinstance(info.get('version'), str):
+        return info['version']
     result = subprocess.run(['dpkg-query', '-W', '-f=${Version}', 'uuway'], capture_output=True, text=True,
                             check=False) if shutil.which('dpkg-query') else None
     return result.stdout if result and result.returncode == 0 and result.stdout else '源码目录'
@@ -1666,7 +1949,7 @@ def build_parser():
 
     setup = commands.add_parser('setup', help='安装并配置（可反复运行）')
     common(setup)
-    setup.add_argument('--installer', type=Path, help='UU 远程官方 Windows 安装包')
+    setup.add_argument('--installer', type=Path, help='本地 UU Windows 安装包；未指定且下载目录中没有时从官方下载')
     setup.add_argument('--prefix', type=Path, help='Wine prefix（默认 ~/.local/share/wineprefixes/uu-remote）')
     setup.add_argument('--only', help='只运行这些步骤（逗号分隔）：' + ', '.join(STEP_NAMES))
     setup.add_argument('--force', help='即使已完成也重做这些步骤')
@@ -1674,12 +1957,18 @@ def build_parser():
     setup.add_argument('--login', action='store_true', help='即使已登录也重新打开 UU 登录一次')
     setup.add_argument('--regrant-screen', action='store_true', help='重新授权屏幕共享')
     setup.add_argument('--restart-services', action='store_true', help='同时重启文字与显示服务')
+    setup.add_argument('--restart-display', action='store_true', help='重启显示服务以加载多屏与超级屏更新（移除现有超级屏）')
     setup.set_defaults(handler=command_setup)
+
+    launch = commands.add_parser('open', help='打开 UU 窗口（含新版 UU 登录所需的服务引导）')
+    launch.add_argument('--prefix', type=Path)
+    launch.set_defaults(handler=command_open)
 
     refresh = commands.add_parser('refresh', help='升级软件包后，重打运行时并重启桥接服务')
     common(refresh)
     refresh.add_argument('--prefix', type=Path)
     refresh.add_argument('--restart-services', action='store_true', help='同时重启文字与显示服务')
+    refresh.add_argument('--restart-display', action='store_true', help='重启显示服务并移除现有超级屏，保留文字服务')
     refresh.set_defaults(handler=command_refresh)
 
     doctor = commands.add_parser('doctor', help='检查环境与安装状态')
@@ -1699,6 +1988,9 @@ def build_parser():
     update.add_argument('--prefix', type=Path)
     update.add_argument('--source', type=Path, help=argparse.SUPPRESS)  # rehearsal: a release staged by hand
     update.add_argument('--tag', help=argparse.SUPPRESS)
+    update.add_argument('--json', action='store_true', help='以 JSON 返回检查结果或更新状态')
+    update.add_argument('--allow-no-recovery', action='store_true',
+                        help='明确允许未配置桌面自动恢复时安装更新；不更改自动登录设置')
     update.add_argument('--reboot-if-stuck', action='store_true',
                         help='回滚后桌面仍然回不来时，自动重启这台机器一次（会中断正在跑的任务）')
     update.set_defaults(handler=command_update)

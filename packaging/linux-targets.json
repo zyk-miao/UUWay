@@ -1,0 +1,20 @@
+{
+  "debian-13": {
+    "image": "debian:13-slim",
+    "format": "deb",
+    "suite": "trixie",
+    "label": "Debian 13"
+  },
+  "fedora": {
+    "image": "fedora:44",
+    "format": "rpm",
+    "suite": "fedora",
+    "label": "Fedora 44 / 45"
+  },
+  "arch": {
+    "image": "archlinux:base-devel",
+    "format": "arch",
+    "suite": "arch",
+    "label": "Arch Linux"
+  }
+}

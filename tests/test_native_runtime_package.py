@@ -18,6 +18,78 @@ spec.loader.exec_module(package)
 
 class PackageIsolationTests(unittest.TestCase):
     @staticmethod
+    def pe_exports(*names):
+        image = bytearray(PackageIsolationTests.pe_input_bridge())
+        struct.pack_into('<IIIII', image, 0x400 + 20, len(names), len(names), 0x2040, 0x2060, 0x2080)
+        position = 0x490
+        for index, name in enumerate(names):
+            encoded = name + b'\0'
+            struct.pack_into('<I', image, 0x440 + index * 4, 0x1000)
+            struct.pack_into('<I', image, 0x460 + index * 4, 0x2000 + position - 0x400)
+            struct.pack_into('<H', image, 0x480 + index * 2, index)
+            image[position:position + len(encoded)] = encoded
+            position += len(encoded)
+        return bytes(image)
+
+    @staticmethod
+    def elf_virtual_exports():
+        image = bytearray(PackageIsolationTests.elf_query_v2())
+        names = b'\0UurbDisplayQueryV2\0UurbVirtualControl\0'
+        image[0x300:0x300 + len(names)] = names
+        struct.pack_into('<Q', image, 0x100 + 64 + 32, len(names))
+        struct.pack_into('<Q', image, 0x100 + 128 + 32, 72)
+        struct.pack_into('<IBBHQQ', image, 0x340 + 48, len(b'\0UurbDisplayQueryV2\0'), 0x12, 0, 1, 0x110, 1)
+        return bytes(image)
+
+    def test_virtual_capability_requires_three_matching_native_artifacts_and_survives_repack(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.fixture(root)
+            bridge = root / package.INPUT_RUNTIME[package.INPUT_BRIDGE_COMPONENT]
+            loader = root / package.INPUT_RUNTIME['runtime/uurb-native-display-loader.dll']
+            backend = root / package.INPUT_RUNTIME['runtime/uurb-native-display.dll.so']
+            bridge.write_bytes(self.pe_exports(package.DISPLAY_SET_EXPORT, package.DISPLAY_DPI_V2_EXPORT,
+                                              package.VIRTUAL_BRIDGE_EXPORT))
+            loader.write_bytes(self.pe_exports(package.DISPLAY_QUERY_V2_EXPORT, package.VIRTUAL_CONTROL_EXPORT))
+            backend.write_bytes(self.elf_virtual_exports())
+            with patch.object(package, 'ROOT', root):
+                release = package.package(root / 'releases', with_input=True)
+                self.assertTrue(release['native_virtual_display_included'])
+                bundle = Path(release['bundle'])
+                # A virtual-capable runtime now publishes the raised refresh
+                # ceiling too, so the schema advanced 40 -> 42. Schema 40 stays
+                # verifiable so bundles built before it can still be reused.
+                self.assertEqual(json.loads((bundle / 'manifest.json').read_text())['contract']['schema_version'], 42)
+                repacked = package.package(root / 'releases', with_input=True, reuse_runtime_from=bundle)
+                self.assertTrue(repacked['native_virtual_display_included'])
+                loader.write_bytes(self.pe_exports(package.DISPLAY_QUERY_V2_EXPORT))
+                with self.assertRaisesRegex(ValueError, 'Virtual display replacement requires matching'):
+                    package.package(root / 'releases', with_input=True)
+
+
+    def test_explicit_amd_bundle_preserves_backend_transport_and_quantization_contract(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.fixture(root)
+            (root / 'build/encoder-backend').write_text('amd-vaapi\n')
+            (root / 'config/dxvk-amd.conf').write_text('dxgi.customVendorId = 10de\n')
+            with patch.object(package, 'ROOT', root):
+                for with_input in (False, True):
+                    with self.subTest(with_input=with_input):
+                        release = package.package(root / 'releases', with_input=with_input)
+                        bundle = Path(release['bundle'])
+                        result = package.verify(bundle)
+                        self.assertEqual(result['encoder_backend'], 'amd-vaapi')
+                        self.assertTrue(result['native_source_timing_included'])
+                        self.assertEqual(result['native_display_set_config_included'], with_input)
+                        manifest = json.loads((bundle / 'manifest.json').read_text())
+                        self.assertEqual(manifest['contract']['gpu_message_version'], 4)
+                        self.assertFalse(manifest['contract']['gpu_zero_copy'])
+                        self.assertIn('temporal_AQ', manifest['contract']['unsupported_encoder_modes'])
+                        self.assertNotIn('AQ', manifest['contract']['unsupported_encoder_modes'])
+                        self.assertEqual((bundle / 'dxvk.conf').read_text(), 'dxgi.customVendorId = 10de\n')
+
+    @staticmethod
     def pe_input_bridge(marker=True, machine=0x8664, export=None):
         """Return a small, non-loadable PE fixture with an export table.
 
@@ -485,7 +557,7 @@ class PackageIsolationTests(unittest.TestCase):
                                   preserve_display_session=False)
                 self.assertFalse(installer.existing_display_policy(main.read_text()))
 
-    def test_kde_service_has_no_mutter_dependency_or_display_write_permission(self):
+    def test_kde_service_wires_the_display_guardian_without_mutter_preservation(self):
         spec=importlib.util.spec_from_file_location('kde_installer', ROOT/'scripts/install-uu-native-service.py')
         installer=importlib.util.module_from_spec(spec);spec.loader.exec_module(installer)
         with tempfile.TemporaryDirectory() as temporary:
@@ -496,16 +568,25 @@ class PackageIsolationTests(unittest.TestCase):
             state=root/'state';state.mkdir(mode=0o700)
             with patch.object(installer.Path, 'home', return_value=root), contextlib.redirect_stdout(io.StringIO()):
                 installer.install(bundle, prefix, state/'portal.json', state, state/'text.sock',
-                                  'metadata', kde_readonly=True)
-                with self.assertRaisesRegex(ValueError, 'KDE'):
+                                  'metadata', preserve_display_session=False)
+                # Explicit preservation still needs a geometry-aware bundle;
+                # asking for it without one must not silently install a policy
+                # the runtime cannot honour.
+                verified = installer.trial.bundle_tools.verify(bundle)
+                without_geometry = dict(verified, native_display_geometry_included=False)
+                with self.assertRaisesRegex(ValueError, 'incompatible bundle'), \
+                        patch.object(installer.trial.bundle_tools, 'verify',
+                                     return_value=without_geometry):
                     installer.install(bundle, prefix, state/'portal.json', state, state/'text.sock',
-                                      preserve_display_session=True, kde_readonly=True)
+                                      'metadata', preserve_display_session=True)
             units=root/'.config/systemd/user'
             bridge=(units/'uu-native-bridge.service').read_text()
-            self.assertNotIn('uu-native-display.service', bridge)
-            self.assertNotIn('--allow-display-reconfigure', bridge)
+            self.assertIn('Wants=uu-native-display.service', bridge)
+            self.assertIn('After=uu-native-display.service', bridge)
+            self.assertIn('--allow-display-reconfigure', bridge)
             self.assertNotIn('@DISPLAY_', bridge)
-            self.assertFalse((units/'uu-native-display.service').exists())
+            self.assertNotIn('--preserve-display-session', bridge)
+            self.assertTrue((units/'uu-native-display.service').exists())
 
     def test_managed_display_policy_does_not_guess_from_comments_or_unknown_options(self):
         spec = importlib.util.spec_from_file_location('policy_installer', ROOT/'scripts/install-uu-native-service.py')

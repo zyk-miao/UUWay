@@ -42,6 +42,9 @@ static uint64_t lifetime;
 static const char *text_socket;
 static unsigned text_reports;
 static const char *settings_path;
+/* Absolute-pointer scope. Zeroed means the legacy whole-desktop range, which
+ * is what a launcher that cannot describe the output still gets. */
+static struct uurb_native_pointer_map pointer_map;
 static struct uurb_input_settings input_settings = {100,100,0};
 static unsigned settings_generation;
 static uint64_t now_ms(void)
@@ -200,8 +203,13 @@ static int configure_device(int fd, int keyboard)
         SET(UI_SET_EVBIT, EV_ABS);
         SET(UI_SET_PROPBIT, INPUT_PROP_POINTER);
         for (unsigned axis = ABS_X; axis <= ABS_Y; ++axis) {
+            /* Range the axis over the mapped output's own pixels, so the
+             * compositor's proportional mapping cannot reach a screen the
+             * phone is not showing. */
             struct uinput_abs_setup abs = {.code = axis,
-                .absinfo = {.minimum = 0, .maximum = 65535}};
+                .absinfo = {.minimum = 0,
+                    .maximum = uurb_native_pointer_max(axis == ABS_X ? pointer_map.width
+                                                                     : pointer_map.height)}};
             SET(UI_ABS_SETUP, &abs);
         }
     }
@@ -346,13 +354,13 @@ static int serve_client(int fd, const char token[64])
         }
         struct uurb_native_events translated;
         unsigned i;
-        for (i = 0; i < request.count; ++i) if (!uurb_native_translate(&input[i], &translated)) break;
+        for (i = 0; i < request.count; ++i) if (!uurb_native_translate(&input[i], &translated, &pointer_map)) break;
         if (i != request.count) {
             if (!response(fd, request.sequence, 0, UURB_X11_ERROR_UNSUPPORTED)) break;
             continue;
         }
         for (i = 0; i < request.count; ++i) {
-            uurb_native_translate(&input[i], &translated);
+            uurb_native_translate(&input[i], &translated, &pointer_map);
             struct uurb_native_scroll next_scroll = scroll;
             struct uurb_input_fraction next_fraction = fraction;
             uurb_input_scale(&translated, &input_settings, &next_fraction);
@@ -386,18 +394,42 @@ static int serve_client(int fd, const char token[64])
     }
     return 1;
 }
+/* ``<output_w>x<output_h>/<workspace_w>x<workspace_h>`` -- the output the
+ * pointer is confined to, and the workspace it sits in.
+ *
+ * Only the output size is used here, because the compositor's mapping is
+ * proportional from the workspace origin: ranging the device over the output's
+ * own pixels confines the pointer exactly when the output starts at (0,0).
+ * The launcher establishes that, and refuses the scope when it does not hold;
+ * the workspace span travels with the request so both sides assert the same
+ * fact. Parsing stays strict: a launcher that cannot describe the output must
+ * say so with the legacy keyword, never with a string this quietly ignores. */
+static int parse_pointer_map(const char *value)
+{
+    unsigned width, height, workspace_width, workspace_height;
+    char tail;
+    if (sscanf(value, "%ux%u/%ux%u%c", &width, &height, &workspace_width, &workspace_height, &tail) != 4)
+        return 0;
+    if (width < 2 || height < 2 || width > 65535 || height > 65535 ||
+        workspace_width < width || workspace_height < height ||
+        workspace_width > 65535 || workspace_height > 65535) return 0;
+    pointer_map.mapped = 1;
+    pointer_map.width = (int)width; pointer_map.height = (int)height;
+    return 1;
+}
 int main(int argc, char **argv)
 {
-    /* Single-output is a required explicit scope, not a claim that arbitrary
-     * multi-monitor/DPI changes are already mapped. Launcher must enforce it. */
+    /* The eighth argument is a required explicit scope. A launcher that knows
+     * the output passes its geometry; ``--single-output`` keeps the legacy
+     * whole-desktop range, and neither form claims arbitrary multi-monitor/DPI
+     * changes are already mapped. Launcher must enforce the choice. */
     if ((argc != 8 && argc != 10 && argc != 12) || strcmp(argv[1], "--user") || strcmp(argv[3], "--token-file") ||
-        strcmp(argv[5], "--seconds") || strcmp(argv[7],
+        strcmp(argv[5], "--seconds") ||
+        (strcmp(argv[7], "--single-output")
 #ifdef UURB_INPUT_EIS
-        "--mapped-output"
-#else
-        "--single-output"
+        && strcmp(argv[7], "--mapped-output")
 #endif
-        )) return 2;
+        && !parse_pointer_map(argv[7]))) return 2;
     for (int i = 8; i < argc; i += 2) {
         if (argv[i+1][0] != '/') return 2;
         if (!strcmp(argv[i], "--text-socket") && !text_socket) text_socket = argv[i+1];
@@ -482,13 +514,25 @@ int main(int argc, char **argv)
     if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) || listen(listener, 2)) goto done;
     socklen_t length = sizeof(address);
     if (getsockname(listener, (struct sockaddr *)&address, &length)) goto done;
+    /* Report the scope that was actually applied, so an operator can tell a
+     * confined pointer from the legacy whole-desktop range. */
     printf("UURB_NATIVE_INPUT {\"event\":\"ready\",\"port\":%u,\"uid\":%u,"
 #ifdef UURB_INPUT_EIS
-           "\"backend\":\"eis\",\"mapped_absolute_input\":true}\n",
+           "\"backend\":\"eis\",\"mapped_absolute_input\":true,",
 #else
-           "\"single_output_only\":true}\n",
+           "\"single_output_only\":%s,",
 #endif
-           ntohs(address.sin_port), (unsigned)uid); fflush(stdout);
+           ntohs(address.sin_port), (unsigned)uid
+#ifndef UURB_INPUT_EIS
+           , pointer_map.mapped ? "true" : "false"
+#endif
+           );
+    if (pointer_map.mapped)
+        printf("\"pointer_output\":\"%dx%d\",\"pointer_axis_max\":\"%dx%d\",",
+               pointer_map.width, pointer_map.height,
+               uurb_native_pointer_max(pointer_map.width),
+               uurb_native_pointer_max(pointer_map.height));
+    printf("\"legacy_whole_desktop\":%s}\n", pointer_map.mapped ? "false" : "true"); fflush(stdout);
     result = 0;
     while (!stopping && now_ms() < lifetime) {
         if (!wait_io(listener, POLLIN, now_ms() + 250)) continue;
