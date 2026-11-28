@@ -7,13 +7,10 @@ work="$repo_dir/build/gpu-relay"
 stage="$repo_dir/build/native-presenter"
 wine_revision=db11d0fe6a169c457e23d007e20404643d067aa8
 codec_revision=e844e5b26f46bb77479f063029595293aa8f812d
-header_archive="$work/downloads/libwine-dev_9.0~repack-4build3_amd64.deb"
-header_sha=b9599eb86a630087248394795cb09abe023745f1230057f9762e152f83101f0a
 wine_bin="${UURB_WINE_BIN:-/opt/wine-stable/bin}"
 cuda_include="${UURB_CUDA_INCLUDE:-/usr/local/cuda/include}"
 wine_headers="${UURB_WINE_HEADERS:-$work/wine-dev/usr/include/wine}"
 tools=(gcc git curl sha256sum "$wine_bin/winegcc")
-[[ "${UURB_ARCH_BUILD:-0}" == 1 ]] || tools+=(dpkg-deb)
 for tool in "${tools[@]}"; do
     command -v "$tool" >/dev/null || { printf 'Missing dependency: %s\n' "$tool" >&2; exit 1; }
 done
@@ -50,19 +47,16 @@ for source in wine-review nv-codec-headers; do
         printf 'Untracked dependency headers: %s\n' "$source" >&2; exit 1;
     }
 done
-mkdir -p "$work/downloads" "$stage"
-if [[ "${UURB_ARCH_BUILD:-0}" != 1 && ! -f "$header_archive" ]]; then
-    curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 \
-        'https://archive.ubuntu.com/ubuntu/pool/universe/w/wine/libwine-dev_9.0~repack-4build3_amd64.deb' \
-        -o "$header_archive.part"
-    printf '%s  %s\n' "$header_sha" "$header_archive.part" | sha256sum --strict -c -
-    mv -- "$header_archive.part" "$header_archive"
+mkdir -p "$stage"
+if [[ "${UURB_ARCH_BUILD:-0}" == 1 ]]; then
+    # Arch builds against the distribution's own Wine 11 headers.
+    [[ -f "$wine_headers/windows/d3d11.h" ]] || {
+        printf 'Missing Wine headers: %s\n' "$wine_headers" >&2; exit 1;
+    }
+else
+    # Debian/Ubuntu/Fedora builds share the pinned Wine 9 D3D11 declarations.
+    bash "$repo_dir/scripts/prepare-wine-headers.sh"
 fi
-if [[ "${UURB_ARCH_BUILD:-0}" != 1 ]]; then
-    printf '%s  %s\n' "$header_sha" "$header_archive" | sha256sum --strict -c -
-    dpkg-deb -x "$header_archive" "$work/wine-dev"
-fi
-[[ -f "$wine_headers/windows/d3d11.h" ]] || { printf 'Missing Wine headers: %s\n' "$wine_headers" >&2; exit 1; }
 bash "$repo_dir/scripts/build-native-presenter.sh"
 common=(-std=c11 -O2 -Wall -Wextra -Werror)
 gcc "${common[@]}" -fPIC -I "$cuda_include" -I "$work/nv-codec-headers/include" \
