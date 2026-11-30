@@ -157,6 +157,7 @@ static struct {
 } files;
 static int64_t saved_files_keep_ms = 10 * 60 * 1000;
 static struct wayland_clipboard wayland_clipboard;
+static int native_x11_only;
 static int64_t now_ms(void);
 
 static void wayland_offer_mime(void *data, struct ext_data_control_offer_v1 *offer,
@@ -522,7 +523,7 @@ static void answer_request(struct side *side, XSelectionRequestEvent *request)
                 offered[count++] = XInternAtom(display, side->formats[index].name, False);
             if (find_format_in(side->formats, side->format_count, "UTF8_STRING"))
                 offered[count++] = XInternAtom(display, "text/plain;charset=utf-8", False);
-            if (wayland_clipboard.ready && side == wayland_clipboard.desktop)
+            if (wayland_clipboard.ready && (native_x11_only || side == wayland_clipboard.desktop))
                 offered[count++] = XInternAtom(display, BRIDGE_TARGET, False);
             XChangeProperty(display, request->requestor, property, XA_ATOM, 32,
                             PropModeReplace, (unsigned char *)offered, count);
@@ -539,7 +540,7 @@ static void answer_request(struct side *side, XSelectionRequestEvent *request)
                 strcmp(name, "text/plain;charset=utf-8") == 0 ? "UTF8_STRING" : name);
 
             if (strcmp(name, BRIDGE_TARGET) == 0 && wayland_clipboard.ready &&
-                side == wayland_clipboard.desktop) {
+                (native_x11_only || side == wayland_clipboard.desktop)) {
                 XChangeProperty(display, request->requestor, property, request->target, 8,
                                 PropModeReplace, (unsigned char *)"", 0);
                 reply.property = property;
@@ -560,6 +561,14 @@ static void answer_request(struct side *side, XSelectionRequestEvent *request)
 static void service_event(struct side *side, XEvent *event)
 {
     if (event->type == side->xfixes_event + XFixesSelectionNotify) {
+        /* Native UU shares the desktop X server. Only native Wayland owner
+         * changes are copied; X11 copies already reach UU directly. */
+        if (native_x11_only) {
+            XFixesSelectionNotifyEvent *notify = (XFixesSelectionNotifyEvent *)event;
+            if (notify->owner == side->window)
+                side->owned_since = notify->selection_timestamp;
+            return;
+        }
         XFixesSelectionNotifyEvent *notify = (XFixesSelectionNotifyEvent *)event;
 
         if (notify->owner == side->window) {
@@ -1471,7 +1480,9 @@ static int run_bridge(const char *uu_display, const char *desktop_display)
         log_line("native Wayland clipboard connected");
     else
         log_line("native Wayland clipboard unavailable; using Xwayland only");
-    if (saved_files_root(root, sizeof(root)))
+    if (native_x11_only && !wayland_clipboard.ready)
+        return 6;
+    if (!native_x11_only && saved_files_root(root, sizeof(root)))
         remove_tree(root);
     if (getenv("UURB_CLIPBOARD_KEEP_SECONDS") != NULL)
         saved_files_keep_ms = atoll(getenv("UURB_CLIPBOARD_KEEP_SECONDS")) * 1000;
@@ -1481,7 +1492,8 @@ static int run_bridge(const char *uu_display, const char *desktop_display)
         int64_t now = now_ms();
 
         if (now >= next_wake) {
-            wake_wine(&uu);
+            if (!native_x11_only)
+                wake_wine(&uu);
             next_wake = now + WINE_WAKE_MS;
         }
         while (XPending(uu.display)) {
@@ -1521,6 +1533,7 @@ int main(int argc, char **argv)
 
     if (argc != 1 && argc != 3)
         return 2;
+    native_x11_only = argc == 3 && strcmp(argv[1], "--native-x11") == 0;
     memset(&action, 0, sizeof(action));
     action.sa_handler = handle_stop;
     sigaction(SIGTERM, &action, NULL);
@@ -1531,7 +1544,8 @@ int main(int argc, char **argv)
         worker = fork();
         if (worker == 0) {
             signal(SIGTERM, SIG_DFL);
-            _exit(run_bridge(argc == 3 ? argv[1] : NULL, argc == 3 ? argv[2] : NULL));
+            _exit(run_bridge(argc == 3 ? (native_x11_only ? argv[2] : argv[1]) : NULL,
+                             argc == 3 ? argv[2] : NULL));
         }
         while (worker > 0 && waitpid(worker, &status, 0) < 0) {
             if (errno == EINTR && stop_requested)

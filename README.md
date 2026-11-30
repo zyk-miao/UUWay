@@ -6,6 +6,9 @@
 
 [English](README.en.md) · [Manjaro KDE 适配记录](docs/manjaro-kde.md) · [AUR 构建与测试记录](docs/aur-manjaro-kde.md)
 
+使用官方**原生 Linux 客户端** `uuyc-bin` 的 KDE Wayland 画面及剪贴板修复，见独立源码包
+[native-linux-kde-fix](native-linux-kde-fix/README.md)，可单独复制到其他机器构建安装。下文主要介绍 Wine 版 UUWay。
+
 ## 状态与限制
 
 **KDE 支持仍属实验性。** 2026-10-14 在一台独立的 Manjaro KDE 测试机上，已验证 AUR 源码构建、pacman 安装、UU 登录、屏幕及输入授权、桥接服务启动，以及 2560 × 1600 桌面的 DMA-BUF 采集和 H.264 编码/解码（画面非全黑）。`uuway doctor` 为 0 失败、0 警告。**这不等于已完成从另一台设备发起的端到端远控验收。** 本机曾显示画面，但鼠标移动引发的黑屏闪烁仍待真实远控复测；声音也曾出现刺耳噪声，不能保证音频可用。

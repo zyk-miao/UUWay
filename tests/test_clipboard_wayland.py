@@ -193,6 +193,28 @@ class NativeWaylandClipboardTests(unittest.TestCase):
         self.copy_native({'text/plain': b'controller text'})
         self.wait_for(lambda: b'unchanged desktop->uu' in self.read_log())
 
+    def test_native_uu_same_display_receives_wayland_text_without_echo(self):
+        os.killpg(self.bridge.pid, signal.SIGTERM)
+        self.bridge.wait(timeout=5)
+        self.bridge = subprocess.Popen(
+            [str(self.build / 'uu-clipboard-bridge'), '--native-x11', self.uu],
+            env=self.environment, stdout=subprocess.DEVNULL, stderr=self.log,
+            start_new_session=True)
+        self.wait_for(lambda: self.read_log().count(b'native Wayland clipboard connected') >= 2)
+        text = 'native UU: \u4e2d\u6587\nsecond line'.encode()
+        self.copy_native({'text/plain;charset=utf-8': text})
+        self.wait_for(lambda: self.paste() == text)
+        targets = self.paste('TARGETS')
+        self.assertIn(b'application/x-uurb-clipboard-bridge', targets)
+        # An imported X11 offer must not cause the helper to publish itself again.
+        self.copy_native({'text/plain': b'echo', 'application/x-uurb-clipboard-bridge': b''})
+        time.sleep(.2)
+        self.assertEqual(self.paste(), text)
+        self.copy_x(self.uu, b'controller copy')
+        self.assertEqual(self.paste(), b'controller copy')
+        self.copy_native({'text/plain': b'new native copy'})
+        self.wait_for(lambda: self.paste() == b'new native copy')
+
 
 if __name__ == '__main__':
     unittest.main()

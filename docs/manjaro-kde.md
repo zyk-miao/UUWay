@@ -46,6 +46,14 @@ kscreen-doctor -j
 nvidia-smi -L
 ```
 
+For NetEase's official native Linux client (`uuyc-bin`), see the separate
+[experimental KDE adapter](uuyc-native-kde.md). Its Mutter-to-Portal service
+has local capture and D-Bus contract validation; the user confirmed incoming
+desktop access and text clipboard synchronization on November 30, 2026.
+Extended stability and the latest wheel direction correction need further use.
+The Wine runtime described on this page
+is a separate installation.
+
 The doctor accepts KDE Wayland and lists the streamed outputs, naming any mirrored or rotated ones it leaves out. It also reports
 missing Wine, NVENC libraries, uinput permissions, portal consent, and services.
 `./install.sh` deliberately stops before apt on Manjaro. The `.deb` release and

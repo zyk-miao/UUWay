@@ -1,0 +1,19 @@
+[Unit]
+Description=Native UU clipboard access on KDE Wayland
+After=graphical-session.target
+PartOf=graphical-session.target
+ConditionPathExists=/opt/uuyc/bin/uuyc
+ConditionEnvironment=XDG_SESSION_TYPE=wayland
+
+[Service]
+Type=simple
+ExecStart=%h/.local/lib/uuway/uuyc-kde/uu-clipboard-bridge --native-x11 ${DISPLAY}
+Environment=UURB_CLIPBOARD_WAYLAND=1
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+
+[Install]
+WantedBy=graphical-session.target
