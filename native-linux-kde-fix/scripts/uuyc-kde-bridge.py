@@ -478,7 +478,15 @@ class Bridge:
             if not stream or stream.get('owner') != item['owner'] or not stream.get('started'):
                 raise ValueError('Unknown or inactive capture stream')
             node, _ = self.portal.stream(stream['monitor'])
-            self.portal.notify(name, 'udd', (node, *args[1:]))
+            # UU addresses the stream in the physical buffer size it receives,
+            # while Mutter and KDE's Portal take absolute pointer positions in
+            # the compositor's logical space. Without this the pointer lands
+            # `scale` times too far right and down on fractional scaling.
+            scale = float(stream['monitor']['scale'])
+            x, y = args[1], args[2]
+            if scale != 1.0:
+                x, y = x / scale, y / scale
+            self.portal.notify(name, 'udd', (node, x, y))
         elif name == 'NotifyPointerAxis':
             dx, dy, flags = args
             # UU's wheel events need their direction reversed on KDE's
