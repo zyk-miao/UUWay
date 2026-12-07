@@ -1,0 +1,24 @@
+[Unit]
+Description=Native UU Remote KDE Wayland compatibility
+After=graphical-session.target xdg-desktop-portal.service
+Before=uuyc-gui.service
+PartOf=graphical-session.target
+ConditionPathExists=/opt/uuyc/bin/uuyc_server
+ConditionEnvironment=XDG_SESSION_TYPE=wayland
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/python3 %h/.local/lib/uuway/uuyc-kde/uuyc-kde-bridge.py --authorize
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+TimeoutStopSec=15
+TimeoutStartSec=140
+
+[Install]
+WantedBy=graphical-session.target
