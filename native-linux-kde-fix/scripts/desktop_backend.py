@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 
 
 def _packaged_wine_directory():
@@ -183,9 +184,22 @@ def plasma_state():
     environment = dict(os.environ, QT_ACCESSIBILITY='0', NO_AT_BRIDGE='1')
     environment.pop('QT_LINUX_ACCESSIBILITY_ALWAYS_ON', None)
     environment.pop('AT_SPI_BUS_ADDRESS', None)
-    result = subprocess.run(['kscreen-doctor', '-j'], capture_output=True, text=True,
-                            timeout=5, check=True, env=environment)
-    return json.loads(result.stdout)
+    # KWin blocks KScreen while it reconfigures outputs, which happens on every
+    # monitor plug, unplug or mode change. A single 5 s attempt used to fail
+    # there, and the bridge then treated the machine as having no monitor at
+    # all and dropped its published capture streams until restarted. Retry
+    # with a short backoff so a reconfiguration simply delays one sample.
+    last = None
+    for attempt in range(4):
+        try:
+            result = subprocess.run(['kscreen-doctor', '-j'], capture_output=True, text=True,
+                                    timeout=5, check=True, env=environment)
+            return json.loads(result.stdout)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError, ValueError) as error:
+            last = error
+            if attempt < 3:
+                time.sleep(0.4 * (attempt + 1))
+    raise last
 
 
 def current_plasma_topology():

@@ -219,6 +219,10 @@ class Portal:
         self.streams = []
         self.subscription = None
         self.busy = False
+        # The portal registry accepts one application id per D-Bus connection.
+        # Registering again after a revoked session fails with "Connection
+        # already associated with an application ID", so remember the success.
+        self.registered = False
 
     def call(self, iface, name, signature=None, values=(), path=PORTAL_PATH):
         return self.bus.call_sync(PORTAL, path, iface, name,
@@ -265,8 +269,10 @@ class Portal:
             raise RuntimeError('Portal authorization is already in progress')
         self.busy = True
         try:
-            self.bus.call_sync(PORTAL, PORTAL_PATH, 'org.freedesktop.host.portal.Registry', 'Register',
-                GLib.Variant('(sa{sv})', ('uuyc', {})), None, Gio.DBusCallFlags.NONE, 10000, None)
+            if not self.registered:
+                self.bus.call_sync(PORTAL, PORTAL_PATH, 'org.freedesktop.host.portal.Registry', 'Register',
+                    GLib.Variant('(sa{sv})', ('uuyc', {})), None, Gio.DBusCallFlags.NONE, 10000, None)
+                self.registered = True
             self.session = self.request(REMOTE, 'CreateSession', '(a{sv})', (),
                 {'session_handle_token': GLib.Variant('s', 'uuyc_kde_' + secrets.token_hex(12))})['session_handle']
             self.subscription = self.bus.signal_subscribe(PORTAL, 'org.freedesktop.portal.Session',
@@ -335,6 +341,9 @@ class Bridge:
         self.allowed = {}
         self.display_clients = set()
         self.loop = GLib.MainLoop()
+        self.reauth_source = None
+        self.reauth_failures = 0
+        self.stopping = False
         for name in (RD, SC, DC):
             reply = self.bus.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus',
                 'org.freedesktop.DBus', 'RequestName', GLib.Variant('(su)', (name, 4)),
@@ -478,7 +487,15 @@ class Bridge:
             if not stream or stream.get('owner') != item['owner'] or not stream.get('started'):
                 raise ValueError('Unknown or inactive capture stream')
             node, _ = self.portal.stream(stream['monitor'])
-            self.portal.notify(name, 'udd', (node, *args[1:]))
+            # UU addresses the stream in the physical buffer size it receives,
+            # while Mutter and KDE's Portal take absolute pointer positions in
+            # the compositor's logical space. Without this the pointer lands
+            # `scale` times too far right and down on fractional scaling.
+            scale = float(stream['monitor']['scale'])
+            x, y = args[1], args[2]
+            if scale != 1.0:
+                x, y = x / scale, y / scale
+            self.portal.notify(name, 'udd', (node, x, y))
         elif name == 'NotifyPointerAxis':
             dx, dy, flags = args
             # UU's wheel events need their direction reversed on KDE's
@@ -553,8 +570,51 @@ class Bridge:
         for item in list(self.objects.values()):
             if item.get('owner') and item['path'] in self.objects:
                 self.stop(item)
+        # A monitor plug or mode change closes the portal session. Without a
+        # new one the bridge keeps advertising capture streams that can never
+        # start, and the controller shows a frozen or missing picture until
+        # the service is restarted by hand.
+        self.schedule_reauth()
+
+    def schedule_reauth(self):
+        """Re-acquire a portal session after a layout change or an external revoke.
+
+        Runs from a timer rather than the caller so the portal wait cannot
+        re-enter the refresh timer. Failures back off and stop after a few
+        attempts instead of spinning on a machine that will not grant again.
+        """
+        if self.stopping or self.reauth_source is not None:
+            return
+        delay = min(1500 << min(self.reauth_failures, 4), 30000)
+
+        def attempt():
+            self.reauth_source = None
+            if self.stopping:
+                return False
+            if self.portal.busy:
+                # An authorization is already running; try again shortly
+                # instead of dropping the request.
+                self.schedule_reauth()
+                return False
+            try:
+                self.portal.start()
+            except Exception as error:
+                self.reauth_failures += 1
+                log('portal_reauth_failed', reason=str(error), failures=self.reauth_failures)
+                if self.reauth_failures < 5:
+                    self.schedule_reauth()
+            else:
+                self.reauth_failures = 0
+                log('portal_reauth_ready', streams=len(self.portal.streams))
+            return False
+
+        self.reauth_source = GLib.timeout_add(delay, attempt)
 
     def refresh(self):
+        if self.portal.busy:
+            # An authorization is iterating the main context; closing or
+            # relaying out now would tear down the session it is building.
+            return True
         try:
             layout = layout_state()
             if layout['serial'] != self.layout['serial']:
@@ -568,6 +628,10 @@ class Bridge:
         return True
 
     def close(self):
+        self.stopping = True
+        if self.reauth_source is not None:
+            GLib.source_remove(self.reauth_source)
+            self.reauth_source = None
         self.revoked()
         self.portal.close()
         for name in self.names:
